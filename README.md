@@ -1,10 +1,12 @@
 # Medis (Rust)
 
-A fast, native Redis GUI for macOS, Windows and Linux. A Rust port of
+A fast, native Redis and Valkey GUI for macOS, Windows and Linux. A Rust port of
 [Medis](https://github.com/luin/medis), built with [egui](https://github.com/emilk/egui).
 
 ![Connect screen](docs/images/connect-light.png)
 ![Browsing keys in the dark theme](docs/images/browse-dark.png)
+![Tree view](docs/images/tree-view.png)
+![A stream](docs/images/stream-view.png)
 
 ## Download
 
@@ -26,14 +28,26 @@ xattr -dr com.apple.quarantine /Applications/Medis.app
 
 ## Features
 
-- **Connections**: host/port, username + password (Redis 6 ACL), SSL/TLS (custom CA, client
-  certificates, skip verification), SSH tunnels (password or private key), and Redis Cluster.
-- **Favorites** to save connections, plus Quick Connect.
-- **Key browser** with pattern filtering, saved patterns, database switching, and type badges.
-- **Editors** for strings, hashes, lists, sets and sorted sets, with JSON and MessagePack
-  formatting for values.
-- **Key operations**: add, rename, duplicate, delete and set expiration.
-- **Terminal** tab for running Redis commands, and a **Config** tab for server settings.
+Works with **Redis** and **Valkey**.
+
+- **Connections**: host/port, username + password (ACL), SSL/TLS (custom CA, client
+  certificates, skip verification), SSH tunnels (password or private key), Redis Cluster and
+  **Sentinel**.
+- **Favorites** to save connections, with **color tags** and a **read-only mode** that refuses
+  every command that changes data. Import and export connections as a JSON file.
+- **Key browser** with pattern filtering, saved patterns, database switching and type badges.
+  Switch between a flat list and a **tree view** that groups keys by `:`.
+- **Multi-select** (Ctrl/Cmd-click, Shift-click, Ctrl/Cmd+A) to delete or export many keys at
+  once, or a whole tree folder.
+- **Editors** for strings, hashes, lists, sets, sorted sets, **streams** and RedisJSON documents.
+- **Value formats**: raw text, JSON, MessagePack, hex, Base64, and gzip / zlib-compressed values
+  shown decompressed.
+- **Key operations**: add, rename, duplicate, delete, set expiration, and expiration of single
+  hash fields (Redis 7.4+ / Valkey 9+).
+- **Import / export keys** as a JSON file (exact copies, TTL included).
+- **Terminal** tab for running commands, a **Pub/Sub** tab to watch and publish messages, an
+  **Analysis** tab with the slow log and memory use by key prefix, and a **Config** tab for
+  server settings.
 - Several connections at once, in tabs or windows.
 - Light and dark themes: use the sun/moon button, or **View → Appearance** to follow the system.
 
@@ -59,8 +73,13 @@ To make a macOS `.app` and `.dmg`, see [packaging/README.md](packaging/README.md
 cargo test --workspace
 ```
 
-The integration and GUI tests that need a server run only when `MEDIS_TEST_REDIS` is set, for
-example `MEDIS_TEST_REDIS=redis://127.0.0.1:6379`.
+The integration and GUI tests that need a server run only when `MEDIS_TEST_REDIS` is set. Fill
+the server with the sample keys first (use a throwaway server, not one you care about):
+
+```sh
+./scripts/seed-test-data.sh 6379            # or: ./scripts/seed-test-data.sh 6379 valkey-cli
+MEDIS_TEST_REDIS=redis://127.0.0.1:6379 cargo test --workspace
+```
 
 ## Project layout
 

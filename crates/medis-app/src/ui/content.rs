@@ -19,10 +19,14 @@
 pub mod common;
 #[path = "content/hash.rs"]
 mod hash;
+#[path = "content/json.rs"]
+mod json;
 #[path = "content/list.rs"]
 mod list;
 #[path = "content/set.rs"]
 mod set;
+#[path = "content/stream.rs"]
+mod stream;
 #[path = "content/string.rs"]
 mod string;
 #[path = "content/zset.rs"]
@@ -45,8 +49,10 @@ pub enum View {
     Loading,
     /// `TYPE` said `none`.
     Deleted,
-    /// stream or some other type.
+    /// A module type this app has no view for.
     Unsupported(String),
+    Stream(stream::State),
+    Json(json::State),
     String(string::State),
     Hash(hash::State),
     List(list::State),
@@ -111,6 +117,8 @@ pub fn show(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
         View::List(s) => list::show(s, ui, inst, cx),
         View::Set(s) => set::show(s, ui, inst, cx),
         View::ZSet(s) => zset::show(s, ui, inst, cx),
+        View::Stream(s) => stream::show(s, ui, inst, cx),
+        View::Json(s) => json::show(s, ui, inst, cx),
     }
     // A sub-view may have reset the view (e.g. via `reload`); keep it only if nothing replaced it.
     if matches!(inst.content.view, View::Empty) {
@@ -133,6 +141,8 @@ pub fn handle_evt(inst: &mut Instance, cx: &mut Cx, evt: &Evt) {
                         "list" => View::List(list::State::new(key, len)),
                         "set" => View::Set(set::State::new(key, len)),
                         "zset" => View::ZSet(zset::State::new(key, len)),
+                        "stream" => View::Stream(stream::State::new(key, len)),
+                        "ReJSON-RL" => View::Json(json::State::new(key, len)),
                         "none" => View::Deleted,
                         other => View::Unsupported(other.to_string()),
                     }
@@ -150,6 +160,8 @@ pub fn handle_evt(inst: &mut Instance, cx: &mut Cx, evt: &Evt) {
                 View::List(s) => list::start(s, inst, cx),
                 View::Set(s) => set::start(s, inst, cx),
                 View::ZSet(s) => zset::start(s, inst, cx),
+                View::Stream(s) => stream::start(s, inst, cx),
+                View::Json(s) => json::start(s, inst, cx),
                 _ => {}
             }
             inst.content.view = view;
@@ -167,6 +179,8 @@ fn dispatch_reply(inst: &mut Instance, cx: &mut Cx, id: ReqId, result: &Result<R
         View::List(s) => list::on_reply(s, inst, cx, id, result),
         View::Set(s) => set::on_reply(s, inst, cx, id, result),
         View::ZSet(s) => zset::on_reply(s, inst, cx, id, result),
+        View::Stream(s) => stream::on_reply(s, inst, cx, id, result),
+        View::Json(s) => json::on_reply(s, inst, cx, id, result),
         _ => {}
     }
     if matches!(inst.content.view, View::Empty) {

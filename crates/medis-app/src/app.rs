@@ -13,7 +13,7 @@ use crate::ui::favorites::Favorites;
 use crate::ui::modal::{Done, Modals};
 use crate::ui::theme::{self, Palette};
 use crate::ui::widgets::{self, TabIcon};
-use crate::ui::{config, connect, content, footer, keys, patterns, terminal};
+use crate::ui::{analysis, config, connect, content, footer, keys, patterns, pubsub, terminal};
 
 /// Everything a menu item or shortcut can ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -551,6 +551,8 @@ fn show_connected(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) {
     egui::CentralPanel::default().frame(Frame::new().fill(pal.content)).show(ui, |ui| match inst.tab {
         MainTab::Content => content::show(ui, inst, cx),
         MainTab::Terminal => terminal::show(ui, inst, cx),
+        MainTab::PubSub => pubsub::show(ui, inst, cx),
+        MainTab::Analysis => analysis::show(ui, inst, cx),
         MainTab::Config => config::show(ui, inst, cx),
     });
 }
@@ -559,14 +561,36 @@ fn show_connected(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) {
 fn main_tab_bar(ui: &mut Ui, inst: &mut Instance, pal: &Palette) {
     let bar = ui.max_rect();
     ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, pal.border));
+    // The connection's colour tag: a strip along the top of the bar.
+    if let Some(col) = inst.color_tag() {
+        ui.painter().rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width(), 3.0)), 0.0, col);
+    }
+    let read_only = inst.is_read_only();
     ui.horizontal_centered(|ui| {
         ui.add_space(8.0);
         widgets::theme_toggle(ui, pal);
+        if read_only {
+            ui.add_space(4.0);
+            let text = egui::RichText::new("READ-ONLY").size(10.5).strong().color(pal.danger);
+            egui::Frame::new()
+                .stroke(Stroke::new(1.0, pal.danger))
+                .corner_radius(4)
+                .inner_margin(Margin::symmetric(6, 2))
+                .show(ui, |ui| ui.label(text))
+                .response
+                .on_hover_text("This connection refuses every command that changes data.");
+        }
     });
     ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         // Right-to-left, so list them backwards.
-        let tabs = [(MainTab::Config, "Config", TabIcon::Cog), (MainTab::Terminal, "Terminal", TabIcon::Window), (MainTab::Content, "Content", TabIcon::Book)];
+        let tabs = [
+            (MainTab::Config, "Config", TabIcon::Cog),
+            (MainTab::Analysis, "Analysis", TabIcon::Chart),
+            (MainTab::PubSub, "Pub/Sub", TabIcon::Signal),
+            (MainTab::Terminal, "Terminal", TabIcon::Window),
+            (MainTab::Content, "Content", TabIcon::Book),
+        ];
         for (tab, label, icon) in tabs {
             let galley = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), pal.text);
             let width = 12.0 + 16.0 + 6.0 + galley.size().x + 12.0;

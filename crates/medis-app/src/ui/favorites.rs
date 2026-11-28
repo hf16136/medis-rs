@@ -77,6 +77,27 @@ pub fn show(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) {
                 if rem.clicked() && can_remove {
                     connect::request_delete(cx);
                 }
+                let more = widgets::icon_button(ui, &pal, |p, r, c| {
+                    for dx in [-4.0, 0.0, 4.0] {
+                        p.circle_filled(Pos2::new(r.center().x + dx, r.center().y), 1.3, c);
+                    }
+                });
+                more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Import or export connections"));
+                let mut transfer_act = None;
+                egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
+                    ui.set_min_width(190.0);
+                    if ui.button("Import Connections...").clicked() {
+                        transfer_act = Some(true);
+                    }
+                    if ui.add_enabled(!cx.favs.list.is_empty(), egui::Button::new("Export Connections...")).clicked() {
+                        transfer_act = Some(false);
+                    }
+                });
+                match transfer_act {
+                    Some(true) => import_connections(cx),
+                    Some(false) => export_connections(cx),
+                    None => {}
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     widgets::theme_toggle(ui, &pal);
                 });
@@ -116,6 +137,14 @@ pub fn show(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) {
             let name = if selected { inst.connect.form.name.as_str() } else { fav.name.as_str() };
             let dragging_this = inst.connect.drag.map(|d| d.from) == Some(i);
             let r = row(ui, &pal, name, selected, RowIcon::Bookmark, dragging_this);
+            let color = if selected { inst.connect.form.color.as_str() } else { fav.color.as_str() };
+            if let Some([cr, cg, cb]) = medis_core::config::color_tag(color) {
+                let c = Pos2::new(r.rect.right() - 18.0, r.rect.center().y);
+                ui.painter().circle_filled(c, 4.5, Color32::from_rgb(cr, cg, cb));
+                if selected {
+                    ui.painter().circle_stroke(c, 4.5, Stroke::new(1.0, Color32::WHITE));
+                }
+            }
             rects.push(r.rect);
             if r.drag_started() && !busy {
                 started = Some(i);
@@ -176,6 +205,52 @@ pub fn show(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) {
     if connect_now {
         connect::connect_now(inst, cx);
     }
+}
+
+/// Writes every favorite to a file the user picks. Passwords are included as stored.
+fn export_connections(cx: &mut Cx) {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Export Connections")
+        .set_file_name("medis-connections.json")
+        .add_filter("JSON", &["json"])
+        .save_file()
+    else {
+        return;
+    };
+    let n = cx.favs.list.len();
+    match std::fs::write(&path, medis_core::transfer::encode_connections(&cx.favs.list)) {
+        Ok(()) => cx.alert(format!(
+            "Exported {n} connections to {}. The file contains their passwords as saved, so keep it private.",
+            path.display()
+        )),
+        Err(e) => cx.alert(format!("Could not write {}: {e}", path.display())),
+    }
+}
+
+/// Adds the connections of a file to the favorites (each gets a fresh id, nothing is replaced).
+fn import_connections(cx: &mut Cx) {
+    let Some(path) = rfd::FileDialog::new().set_title("Import Connections").add_filter("JSON", &["json"]).pick_file() else {
+        return;
+    };
+    let list = match std::fs::read_to_string(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| medis_core::transfer::decode_connections(&t))
+    {
+        Ok(list) => list,
+        Err(e) => {
+            cx.alert(format!("Could not import {}: {e}", path.display()));
+            return;
+        }
+    };
+    let mut added = 0;
+    for mut fav in list {
+        fav.key = format!("favorite-{}", uuid::Uuid::new_v4().simple());
+        if cx.storage.create_favorite(fav).is_ok() {
+            added += 1;
+        }
+    }
+    cx.favs.reload(cx.storage);
+    cx.alert(format!("Imported {added} connections."));
 }
 
 fn pad(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {

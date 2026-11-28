@@ -335,6 +335,22 @@ fn form(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx, pal: &Palette) {
             }
         }
 
+        // Sentinel.
+        field_row(ui, pal, "Sentinel:", |ui| {
+            ui.checkbox(&mut form.sentinel.enabled, "The host above is a Sentinel");
+        });
+        if form.sentinel.enabled {
+            let r = text_row(ui, pal, "Master Name:", &mut form.sentinel.master_name, "mymaster", false);
+            enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let r = text_row(ui, pal, "Sentinel Password:", &mut form.sentinel.password, "Optional", true);
+            enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if form.ssh || form.cluster.enabled {
+                field_row(ui, pal, "", |ui| {
+                    ui.label(RichText::new("Sentinel cannot be combined with an SSH tunnel or a cluster.").size(12.0).color(pal.danger));
+                });
+            }
+        }
+
         // SSL.
         field_row(ui, pal, "SSL:", |ui| {
             ui.checkbox(&mut form.ssl, "");
@@ -447,6 +463,28 @@ fn form(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx, pal: &Palette) {
             let r = text_row(ui, pal, "SSH Port:", &mut form.ssh_port, "22", false);
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         }
+        // Safety and looks.
+        field_row(ui, pal, "Read-only:", |ui| {
+            ui.checkbox(&mut form.read_only, "Refuse commands that change data");
+        });
+        field_row(ui, pal, "Color Tag:", |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui.selectable_label(form.color.is_empty(), "None").clicked() {
+                form.color.clear();
+            }
+            for (name, [r, g, b]) in medis_core::config::COLOR_TAGS {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, form.color == name, format!("Color {name}")));
+                let col = egui::Color32::from_rgb(r, g, b);
+                ui.painter().circle_filled(rect.center(), 6.5, col);
+                if form.color == name {
+                    ui.painter().circle_stroke(rect.center(), 8.5, egui::Stroke::new(1.5, pal.text));
+                }
+                if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    form.color = name.to_string();
+                }
+            }
+        });
         if pick_ssh {
             let dir = dirs::home_dir().map(|h| h.join(".ssh")).filter(|d| d.is_dir());
             inst.connect.pick_file(cx, "Select a private key (Most often in the ~/.ssh)", dir, |path, contents| Pick::SshKey { path, contents });

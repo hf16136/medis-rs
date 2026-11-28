@@ -100,6 +100,8 @@ pub enum TabIcon {
     Book,
     Window,
     Cog,
+    Signal,
+    Chart,
 }
 
 pub fn paint_tab_icon(p: &egui::Painter, rect: Rect, icon: TabIcon, col: Color32) {
@@ -115,6 +117,26 @@ pub fn paint_tab_icon(p: &egui::Painter, rect: Rect, icon: TabIcon, col: Color32
             let r = Rect::from_center_size(c, Vec2::new(13.0, 10.0));
             p.rect_stroke(r, 2.0, s, StrokeKind::Inside);
             p.line_segment([Pos2::new(r.left(), r.top() + 3.0), Pos2::new(r.right(), r.top() + 3.0)], s);
+        }
+        TabIcon::Signal => {
+            p.circle_filled(c, 1.6, col);
+            for (rad, sweep) in [(4.0f32, 0.9f32), (6.5, 0.8)] {
+                for side in [0.0f32, std::f32::consts::PI] {
+                    let pts: Vec<Pos2> = (0..=8)
+                        .map(|i| {
+                            let a = side - sweep + (i as f32 / 8.0) * sweep * 2.0;
+                            Pos2::new(c.x + rad * a.cos(), c.y + rad * a.sin())
+                        })
+                        .collect();
+                    p.add(epaint::PathShape::line(pts, s));
+                }
+            }
+        }
+        TabIcon::Chart => {
+            let base = c.y + 5.0;
+            for (dx, h) in [(-4.5, 5.0), (0.0, 10.0), (4.5, 7.0)] {
+                p.line_segment([Pos2::new(c.x + dx, base), Pos2::new(c.x + dx, base - h)], Stroke::new(2.4, col));
+            }
         }
         TabIcon::Cog => {
             p.circle_stroke(c, 3.0, s);
@@ -192,4 +214,43 @@ pub fn paint_moon(p: &egui::Painter, rect: Rect, col: Color32) {
     };
     arc(c, outer_r, &|q| q.distance(inner_c) > inner_r);
     arc(inner_c, inner_r, &|q| q.distance(c) < outer_r);
+}
+
+/// Header box button that switches the key list between flat and tree (pressed look when on).
+pub fn tree_button(ui: &mut Ui, pal: &Palette, on: bool) -> Response {
+    let accent = pal.accent;
+    let resp = box_button(ui, pal, |p, r, col| {
+        let col = if on { accent } else { col };
+        let s = Stroke::new(1.4, col);
+        let (l, t) = (r.left() + 3.5, r.top() + 4.5);
+        p.line_segment([Pos2::new(l, t), Pos2::new(l + 6.0, t)], s);
+        p.line_segment([Pos2::new(l + 3.0, t + 3.5), Pos2::new(l + 9.0, t + 3.5)], s);
+        p.line_segment([Pos2::new(l + 3.0, t + 7.0), Pos2::new(l + 9.0, t + 7.0)], s);
+    });
+    let label = if on { "Show keys as a flat list" } else { "Show keys as a tree" };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Header box button with three dots, for a menu of less common actions.
+pub fn more_button(ui: &mut Ui, pal: &Palette) -> Response {
+    let resp = box_button(ui, pal, |p, r, col| {
+        let c = r.center();
+        for dx in [-4.0, 0.0, 4.0] {
+            p.circle_filled(Pos2::new(c.x + dx, c.y), 1.2, col);
+        }
+    });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More actions"));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A small disclosure triangle: pointing right when closed, down when open.
+pub fn paint_chevron(p: &egui::Painter, center: Pos2, open: bool, col: Color32) {
+    let s = 3.2;
+    let pts = if open {
+        vec![Pos2::new(center.x - s, center.y - s * 0.6), Pos2::new(center.x + s, center.y - s * 0.6), Pos2::new(center.x, center.y + s * 0.8)]
+    } else {
+        vec![Pos2::new(center.x - s * 0.6, center.y - s), Pos2::new(center.x - s * 0.6, center.y + s), Pos2::new(center.x + s * 0.8, center.y)]
+    };
+    p.add(epaint::PathShape::convex_polygon(pts, col, Stroke::NONE));
 }

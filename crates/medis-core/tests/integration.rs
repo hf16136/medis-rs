@@ -530,3 +530,155 @@ async fn worker_connect_failure() {
     }
     assert!(matches!(recv(&mut rx).await, Evt::Closed));
 }
+
+// ---- v0.2 additions -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn server_identity_matches_info() {
+    let (c, mut conn) = redis_or_skip!();
+    let info = ops::info(&mut conn).await.unwrap();
+    assert!(!c.version.is_empty());
+    if info.contains_key("valkey_version") {
+        assert_eq!(c.server, "Valkey");
+        assert_eq!(c.version, info["valkey_version"]);
+    } else {
+        assert_eq!(c.server, "Redis");
+        assert_eq!(c.version, info["redis_version"]);
+    }
+}
+
+#[tokio::test]
+async fn bulk_delete_memory_and_dump_restore() {
+    let (_c, mut conn) = redis_or_skip!();
+    let p = prefix("bulk");
+    let keys: Vec<String> = (0..5).map(|i| format!("{p}k{i}")).collect();
+    for (i, k) in keys.iter().enumerate() {
+        ops::string_set(&mut conn, k, format!("value-{i}").as_bytes()).await.unwrap();
+    }
+    ops::set_expire(&mut conn, &keys[0], 60_000).await.unwrap();
+
+    // MEMORY USAGE: a number per existing key, None for a missing one.
+    let mut asked = keys.clone();
+    asked.push(format!("{p}missing"));
+    let sizes = ops::memory_usage(&mut conn, &asked).await.unwrap();
+    assert_eq!(sizes.len(), 6);
+    assert!(sizes[..5].iter().all(|s| s.is_some_and(|n| n > 0)));
+    assert_eq!(sizes[5], None);
+
+    // DUMP everything (the missing key is skipped), then round-trip through the file format.
+    let dumped = ops::dump_keys(&mut conn, &asked).await.unwrap();
+    assert_eq!(dumped.len(), 5);
+    assert!(dumped[0].pttl > 0 && dumped[0].pttl <= 60_000);
+    assert_eq!(dumped[1].pttl, 0);
+    let text = medis_core::transfer::encode_keys("test", &dumped);
+    let parsed = medis_core::transfer::decode_keys(&text).unwrap();
+    assert_eq!(parsed, dumped);
+
+    // Bulk delete reports how many existed.
+    assert_eq!(ops::delete_many(&mut conn, &asked).await.unwrap(), 5);
+    assert!(!ops::exists(&mut conn, &keys[2]).await.unwrap());
+
+    // RESTORE brings them back, TTL included; a second run fails with BUSYKEY unless REPLACE.
+    let (ok, failed) = ops::restore_keys(&mut conn, &parsed, false).await.unwrap();
+    assert_eq!((ok, failed.len()), (5, 0));
+    assert_eq!(ops::string_get(&mut conn, &keys[3]).await.unwrap().unwrap(), b"value-3");
+    assert!(ops::pttl(&mut conn, &keys[0]).await.unwrap() > 0);
+    let (ok, failed) = ops::restore_keys(&mut conn, &parsed, false).await.unwrap();
+    assert_eq!((ok, failed.len()), (0, 5));
+    assert!(failed[0].1.contains("BUSYKEY"), "{}", failed[0].1);
+    let (ok, failed) = ops::restore_keys(&mut conn, &parsed, true).await.unwrap();
+    assert_eq!((ok, failed.len()), (5, 0));
+
+    cleanup(&mut conn, &p).await;
+}
+
+#[tokio::test]
+async fn stream_length_on_open() {
+    let (_c, mut conn) = redis_or_skip!();
+    let p = prefix("stream");
+    let key = format!("{p}events");
+    for i in 0..3 {
+        let args: Vec<Vec<u8>> = ["XADD", &key, "*", "n", &i.to_string()].iter().map(|s| s.as_bytes().to_vec()).collect();
+        ops::exec(&mut conn, &args).await.unwrap();
+    }
+    assert_eq!(ops::key_type(&mut conn, &key).await.unwrap(), "stream");
+    assert_eq!(ops::content_len(&mut conn, &key, "stream").await.unwrap(), 3);
+    cleanup(&mut conn, &p).await;
+}
+
+#[tokio::test]
+async fn read_only_connection_refuses_writes() {
+    let Some(url) = test_url() else { return };
+    let mut cfg = cfg_from(&url);
+    cfg.read_only = true;
+    let (tx, mut rx) = Worker::spawn(cfg, Arc::new(|| {}));
+    loop {
+        match recv(&mut rx).await {
+            Evt::Connected(info) => {
+                assert!(info.read_only);
+                break;
+            }
+            Evt::Status(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let key = format!("{}ro", prefix("readonly"));
+    let exec = |parts: &[&str]| Op::Exec(parts.iter().map(|p| p.as_bytes().to_vec()).collect());
+    let ask = |op: Op| {
+        let id = next_req_id();
+        tx.send(Req::new(id, op)).unwrap();
+        id
+    };
+
+    // Reads work.
+    let id = ask(Op::SelectDb(9));
+    wait_reply(&mut rx, id).await.unwrap();
+    let id = ask(exec(&["PING"]));
+    wait_reply(&mut rx, id).await.unwrap();
+    let id = ask(Op::Exists(key.clone()));
+    assert!(matches!(wait_reply(&mut rx, id).await.unwrap(), Reply::Bool(false)));
+
+    // Writes are refused before they reach the server, typed ops and raw commands alike.
+    for op in [
+        Op::StringSet { key: key.clone(), value: b"x".to_vec() },
+        Op::AddKey { key: key.clone(), kind: KeyKind::Hash },
+        Op::DeleteMany(vec![key.clone()]),
+        exec(&["SET", &key, "x"]),
+        exec(&["FLUSHDB"]),
+        exec(&["CONFIG", "SET", "maxmemory", "0"]),
+        exec(&["EVAL", "return 1", "0"]),
+    ] {
+        let id = ask(op.clone());
+        let err = wait_reply(&mut rx, id).await.expect_err(&format!("{op:?} should be refused"));
+        assert_eq!(err.message, ops::ERR_READ_ONLY);
+    }
+    let id = ask(Op::Exists(key.clone()));
+    assert!(matches!(wait_reply(&mut rx, id).await.unwrap(), Reply::Bool(false)));
+    tx.send(Req::new(next_req_id(), Op::Disconnect)).unwrap();
+}
+
+/// Needs a Sentinel in `MEDIS_TEST_SENTINEL` (`host:port/mastername`) that monitors the server
+/// of `MEDIS_TEST_REDIS`. Skipped when unset.
+#[tokio::test]
+async fn connects_through_sentinel() {
+    let Some(spec) = std::env::var("MEDIS_TEST_SENTINEL").ok().filter(|s| !s.is_empty()) else { return };
+    let (addr, name) = spec.split_once('/').expect("host:port/mastername");
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    let mut cfg = ConnectionConfig { host: host.into(), port: port.into(), ..Default::default() };
+    cfg.sentinel.enabled = true;
+    cfg.sentinel.master_name = name.into();
+    let c = connect(&cfg).await.expect("connect through sentinel");
+    let mut conn = c.conn.clone();
+    // We landed on a data node (a Sentinel has no keyspace commands).
+    let p = prefix("sentinel");
+    let key = format!("{p}k");
+    ops::string_set(&mut conn, &key, b"via sentinel").await.unwrap();
+    assert_eq!(ops::string_get(&mut conn, &key).await.unwrap().unwrap(), b"via sentinel");
+    cleanup(&mut conn, &p).await;
+
+    cfg.sentinel.master_name = "no-such-master".into();
+    let err = connect(&cfg).await.unwrap_err();
+    assert!(err.contains("does not know a master"), "{err}");
+    cfg.sentinel.master_name = String::new();
+    assert!(connect(&cfg).await.unwrap_err().contains("master name"));
+}

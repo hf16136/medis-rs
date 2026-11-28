@@ -116,6 +116,19 @@ pub enum Op {
     },
     /// `DEL key`. → [`Reply::Unit`]
     Delete(String),
+    /// `UNLINK`/`DEL` every key. → [`Reply::Int`] (how many existed)
+    DeleteMany(Vec<String>),
+    /// `MEMORY USAGE` of every key. → [`Reply::Sizes`]
+    MemoryUsage(Vec<String>),
+    /// `DUMP` + `PTTL` of every key. → [`Reply::Dump`]
+    DumpKeys(Vec<String>),
+    /// `RESTORE` every item. → [`Reply::Restored`]
+    RestoreKeys {
+        /// What to restore.
+        items: Vec<ops::DumpedKey>,
+        /// Overwrite existing keys.
+        replace: bool,
+    },
     /// PEXPIRE (ms >= 0, error `Update Failed` on 0) / PERSIST (ms < 0). → [`Reply::Unit`]
     SetExpire {
         /// Key name.
@@ -365,6 +378,17 @@ pub enum Reply {
     ZSet(SeqPage<ZItem>),
     /// Raw reply of [`Op::Exec`].
     Value(Value),
+    /// Bytes used per key, in request order (`None` = key gone).
+    Sizes(Vec<Option<u64>>),
+    /// Exported keys.
+    Dump(Vec<ops::DumpedKey>),
+    /// Result of [`Op::RestoreKeys`].
+    Restored {
+        /// Keys restored.
+        ok: u64,
+        /// `(key, error)` of the ones that failed.
+        failed: Vec<(String, String)>,
+    },
 }
 
 /// Which stream ended.
@@ -394,8 +418,12 @@ pub struct ConnectedInfo {
     pub title: String,
     /// `"<sshHost>|<host>|<port>"` (use with [`ConnectionConfig::pattern_key`] semantics).
     pub connection_key: String,
-    /// `redis_version`.
+    /// Server version (`valkey_version` on Valkey).
     pub version: String,
+    /// `Redis` or `Valkey`.
+    pub server: String,
+    /// Writes are refused.
+    pub read_only: bool,
     /// Cluster mode (db selector hidden).
     pub cluster: bool,
     /// The config with defaults applied.
@@ -497,6 +525,7 @@ struct State {
     pubsub: Option<AbortHandle>,
     monitor: Option<AbortHandle>,
     lost_reported: bool,
+    read_only: bool,
 }
 
 async fn run(cfg: ConnectionConfig, mut rx: UnboundedReceiver<Req>, out: Out) {
@@ -527,12 +556,16 @@ async fn run(cfg: ConnectionConfig, mut rx: UnboundedReceiver<Req>, out: Out) {
         title: connected.title.clone(),
         connection_key: connected.connection_key.clone(),
         version: connected.version.clone(),
+        server: connected.server.clone(),
+        read_only: connected.config.read_only,
         cluster: connected.conn.is_cluster(),
         config: connected.config.clone(),
     })));
 
+    let read_only = connected.config.read_only;
     let Connected { conn, client, tunnel, .. } = connected;
     let mut st = State {
+        read_only,
         conn,
         client,
         out: out.clone(),
@@ -582,8 +615,26 @@ fn reply(st: &mut State, id: ReqId, result: Result<Reply>) {
     st.out.send(Evt::Reply { id, result });
 }
 
+/// Whether `op` changes data on the server (refused on a read-only connection).
+fn is_write(op: &Op) -> bool {
+    use Op::*;
+    match op {
+        Exec(args) => !ops::is_read_command(args),
+        AddKey { .. } | Rename { .. } | Delete(_) | DeleteMany(_) | RestoreKeys { .. } | SetExpire { .. }
+        | Duplicate { .. } | StringSet { .. } | HashSet { .. } | HashAdd { .. } | HashRename { .. }
+        | HashDelete { .. } | ListSet { .. } | ListPush { .. } | ListRemove { .. } | SetAdd { .. }
+        | SetReplace { .. } | SetRemove { .. } | ZSetSetScore { .. } | ZSetAdd { .. } | ZSetReplace { .. }
+        | ZSetRemove { .. } => true,
+        _ => false,
+    }
+}
+
 async fn handle(st: &mut State, req: Req) {
     let Req { id, op } = req;
+    if st.read_only && is_write(&op) {
+        reply(st, id, Err(ops::ERR_READ_ONLY.into()));
+        return;
+    }
     match op {
         Op::Disconnect => {}
         Op::CancelScan => abort(&mut st.scan),
@@ -717,7 +768,7 @@ async fn simple(c: &mut RedisConn, op: Op) -> Result<Reply> {
         OpenKey(key) => {
             let ktype = ops::key_type(c, &key).await?;
             let len = match ktype.as_str() {
-                "string" | "list" | "set" | "zset" | "hash" => Some(ops::content_len(c, &key, &ktype).await?),
+                "string" | "list" | "set" | "zset" | "hash" | "stream" => Some(ops::content_len(c, &key, &ktype).await?),
                 _ => None,
             };
             Reply::KeyOpened { ktype, len }
@@ -727,6 +778,13 @@ async fn simple(c: &mut RedisConn, op: Op) -> Result<Reply> {
         AddKey { key, kind } => unit(ops::add_key(c, &key, kind).await)?,
         Rename { old, new } => unit(ops::rename(c, &old, &new).await)?,
         Delete(k) => unit(ops::delete(c, &k).await)?,
+        DeleteMany(keys) => Reply::Int(ops::delete_many(c, &keys).await? as i64),
+        MemoryUsage(keys) => Reply::Sizes(ops::memory_usage(c, &keys).await?),
+        DumpKeys(keys) => Reply::Dump(ops::dump_keys(c, &keys).await?),
+        RestoreKeys { items, replace } => {
+            let (ok, failed) = ops::restore_keys(c, &items, replace).await?;
+            Reply::Restored { ok, failed }
+        }
         SetExpire { key, pttl_ms } => unit(ops::set_expire(c, &key, pttl_ms).await)?,
         Duplicate { source, target, keep_ttl } => unit(ops::duplicate(c, &source, &target, keep_ttl).await)?,
         StringGet(k) => Reply::Bytes(ops::string_get(c, &k).await?),

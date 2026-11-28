@@ -339,3 +339,184 @@ fn theme_choice_carries_over_to_new_windows() {
     assert_eq!(first.ctx.options(|o| o.theme_preference), egui::ThemePreference::Light);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// ---- v0.2 features -----------------------------------------------------------------------------
+
+/// A blocking client on the test server, for seeding keys a test owns.
+fn side_client() -> Option<medis_core::redis::Connection> {
+    let (host, port) = redis_addr()?;
+    medis_core::redis::Client::open(format!("redis://{host}:{port}/")).ok()?.get_connection().ok()
+}
+
+fn side(conn: &mut medis_core::redis::Connection, parts: &[&str]) {
+    let mut cmd = medis_core::redis::cmd(parts[0]);
+    for p in &parts[1..] {
+        cmd.arg(*p);
+    }
+    let _: medis_core::redis::Value = cmd.query(conn).expect("seed command");
+}
+
+/// Saves a screenshot when `MEDIS_SHOTS_DIR` is set (the harness must have been built to render).
+fn shot(h: &mut Harness<'_, MedisApp>, name: &str) {
+    if let Ok(dir) = std::env::var("MEDIS_SHOTS_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        h.run();
+        h.render().expect("render failed").save(std::path::Path::new(&dir).join(format!("{name}.png"))).unwrap();
+    }
+}
+
+fn rendering() -> bool {
+    std::env::var("MEDIS_SHOTS_DIR").is_ok()
+}
+
+#[test]
+fn k_tree_view_groups_keys() {
+    let Some(mut h) = connected_sized(egui::Vec2::new(1100.0, 700.0), rendering()) else { return };
+    filter_to(&mut h, "bulk:key:*", "bulk:key:1");
+    h.get_by_label("Show keys as a tree").click();
+    h.run();
+    // Thirty keys collapse into one folder; the keys are hidden until it is opened.
+    expect(&mut h, "Folder bulk:");
+    expect_gone(&mut h, "bulk:key:1");
+    h.get_by_label("Folder bulk:").click();
+    h.run();
+    h.get_by_label("Folder bulk:key:").click();
+    h.run();
+    expect(&mut h, "bulk:key:1");
+    shot(&mut h, "tree-view");
+    // Back to the flat list (the choice is saved in the settings; restore it for other tests).
+    h.get_by_label("Show keys as a flat list").click();
+    h.run();
+    expect(&mut h, "Show keys as a tree");
+    expect_gone(&mut h, "Folder bulk:");
+}
+
+#[test]
+fn l_stream_view() {
+    let Some(mut conn) = side_client() else { return };
+    let key = format!("smoke:stream:{}", uuid::Uuid::new_v4().simple());
+    side(&mut conn, &["XADD", &key, "1-1", "type", "signup", "user", "alice"]);
+    side(&mut conn, &["XADD", &key, "2-1", "type", "login", "user", "bob"]);
+    let Some(mut h) = connected_sized(egui::Vec2::new(1100.0, 700.0), rendering()) else { return };
+    select_key(&mut h, &key);
+    // Newest first, and the newest entry's fields show as JSON in the (read-only) editor.
+    expect(&mut h, "2-1");
+    expect(&mut h, "1-1");
+    assert!(
+        wait_for(&mut h, "stream entry in editor", |h| {
+            h.query_all_by_role(Role::MultilineTextInput)
+                .any(|n| n.accesskit_node().value().is_some_and(|v| v.contains("login") && v.contains("bob")))
+        }),
+        "the entry's fields never showed"
+    );
+    expect(&mut h, "Read-only");
+    expect(&mut h, "Entries: 2");
+    shot(&mut h, "stream-view");
+    side(&mut conn, &["DEL", &key]);
+}
+
+#[test]
+fn m_select_all_and_bulk_delete() {
+    let Some(mut conn) = side_client() else { return };
+    let prefix = format!("smoke:bulkdel:{}:", uuid::Uuid::new_v4().simple());
+    for i in 0..4 {
+        side(&mut conn, &["SET", &format!("{prefix}{i}"), "x"]);
+    }
+    let Some(mut h) = connected() else { return };
+    let first = format!("{prefix}0");
+    filter_to(&mut h, &format!("{prefix}*"), &first);
+    h.get_by_label(&first).click();
+    h.step();
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    h.step();
+    press(&mut h, egui::Key::Delete);
+    expect(&mut h, "Delete 4 keys?");
+    h.get_by_label("Delete").click();
+    h.step();
+    expect_gone(&mut h, &first);
+    let left: Vec<String> = medis_core::redis::cmd("KEYS").arg(format!("{prefix}*")).query(&mut conn).unwrap();
+    assert!(left.is_empty(), "keys left on the server: {left:?}");
+}
+
+#[test]
+fn n_compressed_and_base64_values() {
+    let Some(mut h) = connected() else { return };
+    let editor_has = |h: &Harness<'_, MedisApp>, text: &str| {
+        h.query_all_by_role(Role::MultilineTextInput).any(|n| n.accesskit_node().value().is_some_and(|v| v.contains(text)))
+    };
+    select_key(&mut h, "blob:gz");
+    assert!(wait_for(&mut h, "decompressed value", |h| editor_has(h, "stored gzip-compressed")), "gzip value was not decompressed");
+    // Base64 text is offered decoded, but opens as the raw text it is.
+    select_key(&mut h, "token:b64");
+    assert!(wait_for(&mut h, "raw base64", |h| editor_has(h, "eyJ1c2VyIjoi")), "base64 value did not show");
+}
+
+#[test]
+fn o_pubsub_tab_receives_messages() {
+    let Some(mut conn) = side_client() else { return };
+    let Some(mut h) = connected_sized(egui::Vec2::new(1100.0, 700.0), rendering()) else { return };
+    open_tab(&mut h, "Pub/Sub");
+    h.run();
+    expect(&mut h, "Not listening.");
+    h.get_by_label("Subscribe").click();
+    expect(&mut h, "Listening. 0 messages");
+    side(&mut conn, &["PUBLISH", "smoke:news", "hello subscribers"]);
+    expect(&mut h, "hello subscribers");
+    expect(&mut h, "smoke:news");
+    shot(&mut h, "pubsub");
+    h.get_by_label("Stop").click();
+    expect(&mut h, "Stopped. 1 messages");
+}
+
+#[test]
+fn p_analysis_tab() {
+    let Some(mut h) = connected_sized(egui::Vec2::new(1100.0, 700.0), rendering()) else { return };
+    filter_to(&mut h, "bulk:key:*", "bulk:key:1");
+    open_tab(&mut h, "Analysis");
+    h.run();
+    expect(&mut h, "Slow Log");
+    h.get_by_label("Memory").click();
+    h.run();
+    let button = h
+        .query_all_by_role(Role::Button)
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Analyze ")))
+        .expect("analyze button");
+    button.click();
+    expect(&mut h, "BY PREFIX");
+    expect(&mut h, "bulk:*");
+    expect(&mut h, "BIGGEST KEYS");
+    shot(&mut h, "analysis-memory");
+}
+
+#[test]
+fn q_read_only_connection() {
+    let Some((host, port)) = redis_addr() else { return };
+    let mut h = make_harness();
+    h.run();
+    h.get_by_label("Refuse commands that change data").click();
+    connect(&mut h, &host, &port);
+    expect(&mut h, "Keys: ");
+    expect(&mut h, "READ-ONLY");
+    open_tab(&mut h, "Terminal");
+    h.run();
+    type_focused(&mut h, "SET smoke:readonly 1");
+    press(&mut h, egui::Key::Enter);
+    expect(&mut h, "This connection is read-only");
+    type_focused(&mut h, "PING");
+    press(&mut h, egui::Key::Enter);
+    expect(&mut h, "PONG");
+}
+
+#[test]
+fn r_connect_form_has_new_options() {
+    let mut h = make_harness_sized(egui::Vec2::new(900.0, 760.0), rendering());
+    h.run();
+    h.get_by_label("The host above is a Sentinel").click();
+    h.run();
+    expect(&mut h, "Master Name:");
+    h.get_by_label("Color red").click();
+    h.run();
+    shot(&mut h, "connect-form");
+}

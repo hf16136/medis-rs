@@ -101,13 +101,20 @@ pub fn badge_color(ktype: &str) -> Color32 {
         "hash" => rgb(0xb8, 0x65, 0xd0),
         "zset" => rgb(0xfa, 0x50, 0x49),
         "set" => rgb(0x23, 0x9f, 0xf2),
+        "stream" => rgb(0x2e, 0xa8, 0x8a),
+        "ReJSON-RL" => rgb(0x6b, 0x7c, 0xe8),
         _ => rgb(0x60, 0xd4, 0xca),
     }
 }
 
 /// Text inside a badge: `str` for strings, otherwise the type name.
 pub fn badge_label(ktype: &str) -> &str {
-    if ktype == "string" { "str" } else { ktype }
+    match ktype {
+        "string" => "str",
+        "stream" => "strm",
+        "ReJSON-RL" => "json",
+        other => other,
+    }
 }
 
 /// A filled accent button (the "primary" action of a form or dialog).

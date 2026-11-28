@@ -103,8 +103,10 @@ pub struct Connected {
     pub title: String,
     /// `"<sshHost>|<host>|<port>"`.
     pub connection_key: String,
-    /// `redis_version` from INFO (e.g. `7.2.4`), empty if unknown.
+    /// Server version from INFO (e.g. `7.2.4`; `valkey_version` on Valkey), empty if unknown.
     pub version: String,
+    /// `Redis` or `Valkey`.
+    pub server: String,
     /// A client for dedicated side connections (pub/sub, MONITOR, db-count probe). In cluster
     /// mode it points at the first seed node. Points at the tunnel's local port when tunnelling.
     pub client: Client,
@@ -150,6 +152,9 @@ pub async fn connect_with(
     if cfg.ssh && cluster {
         return Err("Redis Error: SSH tunnel is not supported in cluster mode.".to_string());
     }
+    if cfg.sentinel.enabled && (cfg.ssh || cluster) {
+        return Err("Redis Error: Sentinel cannot be combined with an SSH tunnel or cluster mode.".to_string());
+    }
 
     // 1. SSH tunnel
     let mut tunnel = None;
@@ -183,6 +188,13 @@ pub async fn connect_with(
     };
     let tunneled = tunnel.is_some();
 
+    // 2b. Sentinel: `host:port` is a Sentinel; ask it where the master is.
+    let (host, port) = if cfg.sentinel.enabled {
+        resolve_sentinel(&cfg, &host, port, tls.as_ref()).await?
+    } else {
+        (host, port)
+    };
+
     let (conn, client) = if cluster {
         let seeds = cfg.cluster_seeds().map_err(|e| format!("Redis Error: {e}"))?;
         let conn = connect_cluster(&cfg, &seeds, tls.as_ref())
@@ -203,7 +215,7 @@ pub async fn connect_with(
     };
 
     let mut conn = conn;
-    let version = handshake(&mut conn).await?;
+    let (server, version) = handshake(&mut conn).await?;
 
     Ok(Connected {
         title: cfg.title(),
@@ -211,21 +223,63 @@ pub async fn connect_with(
         config: cfg,
         conn,
         version,
+        server,
         client,
         tunnel,
     })
 }
 
-/// INFO + version check + PING. Returns `redis_version`.
-async fn handshake(conn: &mut RedisConn) -> Result<String, String> {
+/// Asks the Sentinel at `host:port` for the address of the configured master.
+async fn resolve_sentinel(
+    cfg: &ConnectionConfig,
+    host: &str,
+    port: u16,
+    tls: Option<&crate::config::TlsMaterial>,
+) -> Result<(String, u16), String> {
+    let name = cfg.sentinel.master_name.trim();
+    if name.is_empty() {
+        return Err("Redis Error: Sentinel needs the master name (e.g. mymaster).".to_string());
+    }
+    // The Sentinel has its own (usually empty) password and no ACL user of the data nodes.
+    let mut scfg = cfg.clone();
+    scfg.username = String::new();
+    scfg.password = cfg.sentinel.password.clone();
+    let client = build_client(&scfg, host, port, tls, false).map_err(|e| connect_error_message(&e))?;
+    let mut c = client
+        .get_multiplexed_async_connection_with_config(&async_config())
+        .await
+        .map_err(|e| connect_error_message(&e))?;
+    let addr: Option<(String, u16)> = redis::cmd("SENTINEL")
+        .arg("get-master-addr-by-name")
+        .arg(name)
+        .query_async(&mut c)
+        .await
+        .map_err(|e| connect_error_message(&e))?;
+    addr.ok_or_else(|| format!("Redis Error: Sentinel does not know a master named \"{name}\"."))
+}
+
+/// Server name and version out of parsed `INFO server`: Valkey reports a Redis-compatible
+/// `redis_version` next to its own `valkey_version` / `server_name:valkey`.
+pub fn server_identity(info: &std::collections::HashMap<String, String>) -> (String, String) {
+    let redis_version = info.get("redis_version").cloned().unwrap_or_default();
+    let is_valkey = info.get("server_name").is_some_and(|n| n.eq_ignore_ascii_case("valkey"))
+        || info.contains_key("valkey_version");
+    if is_valkey {
+        ("Valkey".to_string(), info.get("valkey_version").cloned().unwrap_or(redis_version))
+    } else {
+        ("Redis".to_string(), redis_version)
+    }
+}
+
+/// INFO + version check + PING. Returns the server name and version.
+async fn handshake(conn: &mut RedisConn) -> Result<(String, String), String> {
     // In cluster mode a plain INFO fans out to every node; ask a single one.
     let info: String = crate::ops::query_any(conn, redis::cmd("INFO").arg("server").clone())
         .await
         .map_err(|e| core_error_message(&e.message))?;
-    let version = crate::ops::parse_info(&info)
-        .get("redis_version")
-        .cloned()
-        .unwrap_or_default();
+    let parsed = crate::ops::parse_info(&info);
+    let identity = server_identity(&parsed);
+    let version = parsed.get("redis_version").cloned().unwrap_or_default();
     if let Some(v) = parse_version(&version)
         && v < (2, 8)
     {
@@ -236,7 +290,7 @@ async fn handshake(conn: &mut RedisConn) -> Result<String, String> {
         .await
         .map(|_| ())
         .map_err(|e| connect_error_message(&e))?;
-    Ok(version)
+    Ok(identity)
 }
 
 /// Parses `major.minor[.patch...]` into `(major, minor)`.

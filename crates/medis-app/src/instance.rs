@@ -20,7 +20,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::ui::favorites::Favorites;
 use crate::ui::modal::{Callback, ModalSpec, Modals, Outcome};
 use crate::ui::theme::Palette;
-use crate::ui::{config, connect, content, editor, footer, keys, terminal};
+use crate::ui::{analysis, config, connect, content, editor, footer, keys, pubsub, terminal};
 
 /// The UI modules that can send requests and receive their answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,16 +31,20 @@ pub enum Module {
     Terminal,
     Config,
     Footer,
+    Analysis,
+    PubSub,
 }
 
 impl Module {
-    pub const ALL: [Module; 6] = [
+    pub const ALL: [Module; 8] = [
         Module::Keys,
         Module::Content,
         Module::Editor,
         Module::Terminal,
         Module::Config,
         Module::Footer,
+        Module::Analysis,
+        Module::PubSub,
     ];
 }
 
@@ -50,6 +54,8 @@ pub enum MainTab {
     #[default]
     Content,
     Terminal,
+    PubSub,
+    Analysis,
     Config,
 }
 
@@ -105,6 +111,8 @@ pub struct Instance {
     pub terminal: terminal::TerminalState,
     pub config: config::ConfigState,
     pub footer: footer::FooterState,
+    pub analysis: analysis::AnalysisState,
+    pub pubsub: pubsub::PubSubState,
 
     // ---- connection screen ----
     pub connect: connect::ConnectState,
@@ -132,11 +140,24 @@ impl Instance {
             terminal: Default::default(),
             config: Default::default(),
             footer: Default::default(),
+            analysis: Default::default(),
+            pubsub: Default::default(),
             connect: Default::default(),
             tx: None,
             rx: None,
             owners: HashMap::new(),
         }
+    }
+
+    /// `true` when the connection refuses writes.
+    pub fn is_read_only(&self) -> bool {
+        self.info.as_deref().is_some_and(|i| i.read_only)
+    }
+
+    /// The connection's colour tag, if it has one.
+    pub fn color_tag(&self) -> Option<egui::Color32> {
+        let info = self.info.as_deref()?;
+        medis_core::config::color_tag(&info.config.color).map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
     }
 
     /// `true` for a cluster connection (db 0 only, no db selector).
@@ -203,12 +224,14 @@ impl Instance {
         self.terminal = Default::default();
         self.config = Default::default();
         self.footer = Default::default();
+        self.analysis = Default::default();
+        self.pubsub = Default::default();
     }
 
     /// The text for the native window title.
     pub fn window_title(&self) -> String {
         match (&self.info, self.phase) {
-            (Some(info), Phase::Connected) => format!("(Redis {}) {}", info.version, info.title),
+            (Some(info), Phase::Connected) => format!("({} {}) {}", info.server, info.version, info.title),
             _ => "Medis".into(),
         }
     }
@@ -282,6 +305,8 @@ impl Instance {
             Module::Terminal => terminal::handle_evt(self, cx, evt),
             Module::Config => config::handle_evt(self, cx, evt),
             Module::Footer => footer::handle_evt(self, cx, evt),
+            Module::Analysis => analysis::handle_evt(self, cx, evt),
+            Module::PubSub => pubsub::handle_evt(self, cx, evt),
         }
     }
 }

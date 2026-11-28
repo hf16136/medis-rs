@@ -18,6 +18,8 @@ dirs.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 rmpv.workspace = true
+flate2.workspace = true
+base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]

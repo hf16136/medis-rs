@@ -32,6 +32,28 @@ enum Pending {
     Delete { field: String },
     Exists { src: String, target: String, value: Vec<u8> },
     Rename { src: String, target: String, overwrite: bool },
+    /// `HPTTL` before the field-expiration dialog.
+    FieldTtl { field: String },
+    /// `HPEXPIRE` / `HPERSIST`.
+    FieldExpire,
+}
+
+/// Shown when the server has no per-field expiration.
+const NO_FIELD_TTL: &str = "This server cannot expire single hash fields. That needs Redis 7.4 or newer, or Valkey 9 or newer.";
+
+fn exec(parts: &[&str]) -> Op {
+    Op::Exec(parts.iter().map(|p| p.as_bytes().to_vec()).collect())
+}
+
+/// The first integer of an `HPTTL` / `HPEXPIRE` reply (`[n]`).
+fn first_int(reply: &Reply) -> Option<i64> {
+    match reply {
+        Reply::Value(medis_core::redis::Value::Array(items)) => match items.first() {
+            Some(medis_core::redis::Value::Int(n)) => Some(*n),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Something the user asked for during the frame; applied after the layout pass.
@@ -41,6 +63,7 @@ enum Act {
     CommitRename { row: usize, new: String },
     Delete(usize),
     Add,
+    FieldTtl(usize),
 }
 
 /// The inline rename in progress.
@@ -279,6 +302,11 @@ impl State {
                             acts.push(Act::StartRename(i));
                             ui.close();
                         }
+                        if ui.button("Set Field Expiration...").clicked() {
+                            acts.push(Act::Select(i));
+                            acts.push(Act::FieldTtl(i));
+                            ui.close();
+                        }
                         if ui.button("Delete").clicked() {
                             acts.push(Act::Select(i));
                             acts.push(Act::Delete(i));
@@ -397,6 +425,12 @@ pub fn show(st: &mut State, ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx)
             }
             Act::Delete(row) => st.ask_delete(cx, row),
             Act::Add => st.ask_add(cx),
+            Act::FieldTtl(row) => {
+                if let Some((field, _)) = st.items.get(row).cloned() {
+                    let op = exec(&["HPTTL", &st.key, "FIELDS", "1", &field]);
+                    st.send(inst, op, Pending::FieldTtl { field });
+                }
+            }
         }
     }
 }
@@ -433,6 +467,41 @@ pub fn on_reply(st: &mut State, inst: &mut Instance, cx: &mut Cx, id: ReqId, res
     }
     let Some(pending) = st.pending.remove(&id) else { return };
     match pending {
+        Pending::FieldTtl { field } => match result {
+            Ok(reply) => {
+                let current = first_int(reply).unwrap_or(-1);
+                let key = st.key.clone();
+                let spec = ModalSpec::form(
+                    "",
+                    "Set Expiration",
+                    &format!("Expiration of the field \"{field}\". A negative number removes it."),
+                    vec![Field::number("PTTL (ms):", Some(current as f64))],
+                );
+                cx.modal(spec, move |inst, _cx, out| {
+                    if !out.is_ok() {
+                        return;
+                    }
+                    let ms = out.number(0) as i64;
+                    with_state(inst, move |st, inst| {
+                        if st.key != key {
+                            return;
+                        }
+                        let op = if ms < 0 {
+                            exec(&["HPERSIST", &key, "FIELDS", "1", &field])
+                        } else {
+                            exec(&["HPEXPIRE", &key, &ms.to_string(), "FIELDS", "1", &field])
+                        };
+                        st.send(inst, op, Pending::FieldExpire);
+                    });
+                });
+            }
+            Err(e) if e.message.to_lowercase().contains("unknown command") => cx.alert(NO_FIELD_TTL),
+            Err(e) => cx.alert(e.to_string()),
+        },
+        Pending::FieldExpire => match result {
+            Ok(_) => inst.content_version += 1,
+            Err(e) => cx.alert(e.to_string()),
+        },
         Pending::Add { field } => match result {
             Ok(_) => {
                 if st.seen.insert(field.clone()) {

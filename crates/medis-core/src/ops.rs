@@ -302,6 +302,134 @@ pub async fn delete(conn: &mut RedisConn, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes many keys, one command per key (so it also works across cluster slots). Uses
+/// `UNLINK` (non-blocking) and falls back to `DEL` on servers older than 4.0. Returns how many
+/// existed.
+pub async fn delete_many(conn: &mut RedisConn, keys: &[String]) -> Result<u64> {
+    let mut n = 0u64;
+    let mut unlink = true;
+    for k in keys {
+        if unlink {
+            match redis::cmd("UNLINK").arg(k).query_async::<u64>(conn).await {
+                Ok(d) => {
+                    n += d;
+                    continue;
+                }
+                Err(e) if e.code() == Some("ERR") && e.to_string().contains("unknown command") => unlink = false,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        n += redis::cmd("DEL").arg(k).query_async::<u64>(conn).await?;
+    }
+    Ok(n)
+}
+
+/// `MEMORY USAGE key` for each key (`None` when the key is gone).
+pub async fn memory_usage(conn: &mut RedisConn, keys: &[String]) -> Result<Vec<Option<u64>>> {
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        out.push(redis::cmd("MEMORY").arg("USAGE").arg(k).query_async(conn).await?);
+    }
+    Ok(out)
+}
+
+/// One exported key: the `DUMP` payload and the remaining TTL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpedKey {
+    /// Key name.
+    pub key: String,
+    /// Remaining TTL in ms; `0` = no expiry.
+    pub pttl: u64,
+    /// The serialized value as returned by `DUMP`.
+    pub data: Vec<u8>,
+}
+
+/// `DUMP` + `PTTL` for each key; keys that no longer exist are skipped.
+pub async fn dump_keys(conn: &mut RedisConn, keys: &[String]) -> Result<Vec<DumpedKey>> {
+    let mut out = Vec::new();
+    for k in keys {
+        let data: Option<Vec<u8>> = redis::cmd("DUMP").arg(k).query_async(conn).await?;
+        let Some(data) = data else { continue };
+        let pttl: i64 = redis::cmd("PTTL").arg(k).query_async(conn).await?;
+        out.push(DumpedKey { key: k.clone(), pttl: pttl.max(0) as u64, data });
+    }
+    Ok(out)
+}
+
+/// `RESTORE` each item. Returns the number restored and `(key, error)` for the ones that failed
+/// (an existing key fails with `BUSYKEY` unless `replace`).
+pub async fn restore_keys(
+    conn: &mut RedisConn,
+    items: &[DumpedKey],
+    replace: bool,
+) -> Result<(u64, Vec<(String, String)>)> {
+    let mut ok = 0u64;
+    let mut failed = Vec::new();
+    for it in items {
+        let mut c = redis::cmd("RESTORE");
+        c.arg(&it.key).arg(it.pttl).arg(it.data.as_slice());
+        if replace {
+            c.arg("REPLACE");
+        }
+        match c.query_async::<Value>(conn).await {
+            Ok(_) => ok += 1,
+            Err(e) if e.is_io_error() || e.is_connection_dropped() => return Err(e.into()),
+            Err(e) => failed.push((it.key.clone(), redis_error_message(&e))),
+        }
+    }
+    Ok((ok, failed))
+}
+
+/// Commands that never change data: the only ones a read-only connection lets through the
+/// terminal. Anything not listed (including new or module commands) is refused.
+const READ_COMMANDS: &[&str] = &[
+    "AUTH", "BITCOUNT", "BITPOS", "CLIENT", "CLUSTER", "COMMAND", "CONFIG", "DBSIZE", "DUMP", "ECHO", "EXISTS",
+    "EXPIRETIME", "GEODIST", "GEOHASH", "GEOPOS", "GEORADIUS_RO", "GEORADIUSBYMEMBER_RO", "GEOSEARCH", "GET",
+    "GETBIT", "GETRANGE", "HELLO", "HEXISTS", "HGET", "HGETALL", "HKEYS", "HLEN", "HMGET", "HRANDFIELD", "HSCAN",
+    "HSTRLEN", "HTTL", "HPTTL", "HEXPIRETIME", "HPEXPIRETIME", "HVALS", "INFO", "JSON.GET", "JSON.MGET",
+    "JSON.TYPE", "JSON.OBJKEYS", "JSON.OBJLEN", "JSON.ARRLEN", "JSON.STRLEN", "KEYS", "LASTSAVE", "LATENCY",
+    "LCS", "LINDEX", "LLEN", "LOLWUT", "LPOS", "LRANGE", "MEMORY", "MGET", "MONITOR", "OBJECT", "PEXPIRETIME",
+    "PFCOUNT", "PING", "PSUBSCRIBE", "PTTL", "PUBSUB", "RANDOMKEY", "ROLE", "SCAN", "SCARD", "SDIFF", "SELECT",
+    "SINTER", "SINTERCARD", "SISMEMBER", "SLOWLOG", "SMEMBERS", "SMISMEMBER", "SRANDMEMBER", "SSCAN", "STRLEN",
+    "SUBSCRIBE", "SUBSTR", "SUNION", "TIME", "TOUCH", "TTL", "TYPE", "XINFO", "XLEN", "XPENDING", "XRANGE",
+    "XREVRANGE", "ZCARD", "ZCOUNT", "ZDIFF", "ZINTER", "ZINTERCARD", "ZLEXCOUNT", "ZMSCORE", "ZRANDMEMBER",
+    "ZRANGE", "ZRANGEBYLEX", "ZRANGEBYSCORE", "ZRANK", "ZREVRANGE", "ZREVRANGEBYLEX", "ZREVRANGEBYSCORE",
+    "ZREVRANK", "ZSCAN", "ZSCORE", "ZUNION",
+];
+
+/// Sub-commands of otherwise read-only commands that do change something.
+const WRITE_SUBCOMMANDS: &[(&str, &[&str])] = &[
+    ("CONFIG", &["SET", "REWRITE", "RESETSTAT"]),
+    ("CLIENT", &["KILL", "PAUSE", "UNPAUSE", "NO-EVICT", "NO-TOUCH", "REPLY"]),
+    ("CLUSTER", &[
+        "ADDSLOTS", "ADDSLOTSRANGE", "DELSLOTS", "DELSLOTSRANGE", "FAILOVER", "FLUSHSLOTS", "FORGET", "MEET",
+        "REPLICATE", "RESET", "SAVECONFIG", "SET-CONFIG-EPOCH", "SETSLOT", "BUMPEPOCH",
+    ]),
+    ("SLOWLOG", &["RESET"]),
+    ("LATENCY", &["RESET"]),
+    ("MEMORY", &["PURGE"]),
+    ("OBJECT", &[]),
+    ("XINFO", &[]),
+    ("PUBSUB", &[]),
+];
+
+/// Whether a read-only connection may run this raw command.
+pub fn is_read_command(args: &[Vec<u8>]) -> bool {
+    let Some(name) = args.first().and_then(|a| std::str::from_utf8(a).ok()) else { return false };
+    let name = name.to_ascii_uppercase();
+    if !READ_COMMANDS.contains(&name.as_str()) {
+        return false;
+    }
+    let sub = args.get(1).and_then(|a| std::str::from_utf8(a).ok()).map(str::to_ascii_uppercase);
+    match (WRITE_SUBCOMMANDS.iter().find(|(c, _)| *c == name), sub) {
+        (Some((_, blocked)), Some(sub)) => !blocked.contains(&sub.as_str()),
+        _ => true,
+    }
+}
+
+/// Alert text when a read-only connection refuses a write.
+pub const ERR_READ_ONLY: &str = "This connection is read-only. Turn off \"Read-only\" in its settings to make changes.";
+
 /// Sets the expiration: `pttl_ms >= 0` → `PEXPIRE` (a reply `<= 0` → error `Update Failed`),
 /// `< 0` → `PERSIST`.
 pub async fn set_expire(conn: &mut RedisConn, key: &str, pttl_ms: i64) -> Result<()> {
@@ -345,6 +473,7 @@ pub async fn content_len(conn: &mut RedisConn, key: &str, ktype: &str) -> Result
         "set" => "SCARD",
         "zset" => "ZCARD",
         "hash" => "HLEN",
+        "stream" => "XLEN",
         other => return Err(CoreError::msg(format!("Unsupported type: {other}"))),
     };
     Ok(redis::cmd(name).arg(key).query_async(conn).await?)
@@ -692,6 +821,20 @@ pub fn parse_select(args: &[Vec<u8>]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_filter() {
+        let c = |s: &str| s.split(' ').map(|a| a.as_bytes().to_vec()).collect::<Vec<_>>();
+        assert!(is_read_command(&c("get a")));
+        assert!(is_read_command(&c("CONFIG GET maxmemory")));
+        assert!(is_read_command(&c("slowlog get 10")));
+        assert!(!is_read_command(&c("CONFIG SET maxmemory 1")));
+        assert!(!is_read_command(&c("set a b")));
+        assert!(!is_read_command(&c("FLUSHALL")));
+        assert!(!is_read_command(&c("EVAL x 0")));
+        assert!(!is_read_command(&c("slowlog reset")));
+        assert!(!is_read_command(&[]));
+    }
 
     #[test]
     fn info_parsing() {

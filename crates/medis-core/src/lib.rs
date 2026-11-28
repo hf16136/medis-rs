@@ -28,13 +28,14 @@ pub mod scan;
 pub mod scripts;
 pub mod ssh;
 pub mod storage;
+pub mod transfer;
 pub mod worker;
 
 pub use cmdline::{
     COMMANDS, CONFIRM_PROMPT, PROMPT, Special, SplitError, classify, complete, completions,
     needs_confirm, parse_confirm, split_args,
 };
-pub use config::{ClusterConfig, ConnectionConfig, TlsConfig};
+pub use config::{ClusterConfig, ConnectionConfig, SentinelConfig, TlsConfig};
 pub use conn::{Connected, RedisConn, connect, connect_with};
 pub use error::CoreError;
 pub use format::{

@@ -4,14 +4,15 @@
 //! first scan starts lazily the first time `show` runs (state is reset on every connect). The
 //! `Keys: N` / `DB:` bar and the `INFO` polling live in `footer.rs` and are drawn from here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use egui::text::{CCursorRange, LayoutJob};
 use egui::{
     Align, CursorIcon, EventFilter, FontId, Id, Key, Layout, Margin, Modifiers, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, UiBuilder, Vec2,
 };
-use medis_core::ops::KeyKind;
+use medis_core::ops::{DumpedKey, KeyKind};
+use medis_core::transfer;
 use medis_core::worker::{Op, Reply};
 use medis_core::{CoreError, Evt, KeyItem, ReqId, ScanCursor};
 
@@ -36,6 +37,106 @@ enum Pending {
     Pttl(String),
     Expire,
     Duplicate(String),
+    DeleteMany,
+    Export,
+    Import,
+}
+
+/// Indent of one tree level.
+const INDENT: f32 = 14.0;
+/// Folder separator of the tree view.
+const SEP: char = ':';
+
+/// One visible row of the list.
+#[derive(Clone, Debug, PartialEq)]
+enum Row {
+    /// A group of keys sharing `path` (which ends with the separator).
+    Folder { path: String, name: String, depth: u16, count: usize, open: bool },
+    /// `items[idx]`; the label starts at byte `label` of the key.
+    Key { idx: usize, depth: u16, label: usize },
+}
+
+/// Builds the visible rows. Flat: one row per key, in scan order. Tree: keys sorted by name and
+/// grouped by `:`-separated prefix; a prefix becomes a folder only when at least two keys share
+/// it, folders come before the keys of the same level, and closed folders hide their children.
+fn build_rows(items: &[KeyItem], tree: bool, open: &HashSet<String>) -> Vec<Row> {
+    if !tree {
+        return (0..items.len()).map(|idx| Row::Key { idx, depth: 0, label: 0 }).collect();
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|a, b| items[*a].key.cmp(&items[*b].key));
+    let mut out = Vec::with_capacity(items.len());
+    group(items, &order, 0, 0, open, &mut out);
+    out
+}
+
+/// Orders text the way people read it: digit runs compare as numbers, so `key:2` sorts before
+/// `key:10`.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let run = |s: &[u8], from: usize| (from..s.len()).find(|k| !s[*k].is_ascii_digit()).unwrap_or(s.len());
+            let (ie, je) = (run(a, i), run(b, j));
+            let strip = |s: &[u8]| s.iter().position(|c| *c != b'0').map(|z| s[z..].to_vec()).unwrap_or_default();
+            let (x, y) = (strip(&a[i..ie]), strip(&b[j..je]));
+            let ord = x.len().cmp(&y.len()).then_with(|| x.cmp(&y));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            (i, j) = (ie, je);
+        } else {
+            if a[i] != b[j] {
+                return a[i].cmp(&b[j]);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j)).then_with(|| a.cmp(b))
+}
+
+/// Emits the rows of one tree level. `order` holds the item indexes of this level sorted by key,
+/// so the keys sharing a prefix are next to each other.
+fn group(items: &[KeyItem], order: &[usize], prefix: usize, depth: u16, open: &HashSet<String>, out: &mut Vec<Row>) {
+    let mut leaves: Vec<usize> = Vec::new();
+    // (start, end) ranges of `order`, with the byte where the folder's path ends.
+    let mut folders: Vec<(usize, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let key = &items[order[i]].key;
+        let seg_end = key[prefix..].find(SEP).map(|p| prefix + p + SEP.len_utf8());
+        let Some(end) = seg_end else {
+            leaves.push(order[i]);
+            i += 1;
+            continue;
+        };
+        let path = &key[..end];
+        let mut j = i + 1;
+        while j < order.len() && items[order[j]].key.starts_with(path) {
+            j += 1;
+        }
+        if j - i < 2 {
+            leaves.push(order[i]);
+        } else {
+            folders.push((i, j, end));
+        }
+        i = j;
+    }
+    let name_of = |f: &(usize, usize, usize)| &items[order[f.0]].key[prefix..f.2 - SEP.len_utf8()];
+    folders.sort_by(|a, b| natural_cmp(name_of(a), name_of(b)));
+    for f in &folders {
+        let path = &items[order[f.0]].key[..f.2];
+        let is_open = open.contains(path);
+        out.push(Row::Folder { path: path.to_string(), name: name_of(f).to_string(), depth, count: f.1 - f.0, open: is_open });
+        if is_open {
+            group(items, &order[f.0..f.1], f.2, depth + 1, open, out);
+        }
+    }
+    leaves.sort_by(|a, b| natural_cmp(&items[*a].key[prefix..], &items[*b].key[prefix..]));
+    out.extend(leaves.into_iter().map(|idx| Row::Key { idx, depth, label: prefix }));
 }
 
 /// An inline rename in progress.
@@ -69,6 +170,42 @@ pub struct KeysState {
     scroll_y: f32,
     view_h: f32,
     scroll_set: Option<f32>,
+    /// Tree view on (loaded from the settings the first time the list shows).
+    tree: bool,
+    /// Open folders of the tree, by path.
+    open: HashSet<String>,
+    /// The visible rows, rebuilt when `rows_sig` no longer matches.
+    rows: Vec<Row>,
+    rows_sig: Option<(u64, usize, bool)>,
+    /// Bumped whenever `items` or `open` change.
+    rev: u64,
+    /// Every selected key (the primary one, `selected`, included).
+    multi: HashSet<String>,
+    /// Row a Shift-click extends from.
+    anchor: Option<usize>,
+}
+
+/// Names of the keys loaded in the list (for the memory analysis).
+pub fn loaded_keys(inst: &Instance) -> Vec<String> {
+    inst.keys.items.iter().map(|i| i.key.clone()).collect()
+}
+
+/// Makes `st.rows` match the items / tree mode / open folders.
+fn ensure_rows(st: &mut KeysState) {
+    let sig = (st.rev, st.items.len(), st.tree);
+    if st.rows_sig != Some(sig) {
+        st.rows = build_rows(&st.items, st.tree, &st.open);
+        st.rows_sig = Some(sig);
+    }
+}
+
+fn row_of(st: &KeysState, idx: usize) -> Option<usize> {
+    st.rows.iter().position(|r| matches!(r, Row::Key { idx: i, .. } if *i == idx))
+}
+
+/// The selected keys, in list order.
+fn selected_keys(st: &KeysState) -> Vec<String> {
+    st.items.iter().filter(|i| st.multi.contains(&i.key)).map(|i| i.key.clone()).collect()
 }
 
 fn list_id(inst_id: u64) -> Id {
@@ -87,6 +224,9 @@ fn refresh(inst: &mut Instance) {
     let pattern = inst.keys.pattern.clone();
     let st = &mut inst.keys;
     st.items.clear();
+    st.rev += 1;
+    st.multi.clear();
+    st.anchor = None;
     st.cursor = ScanCursor::default();
     st.selected = None;
     st.rename = None;
@@ -118,6 +258,9 @@ fn scan_more(inst: &mut Instance) {
 fn clear_list(inst: &mut Instance) {
     let st = &mut inst.keys;
     st.items.clear();
+    st.rev += 1;
+    st.multi.clear();
+    st.anchor = None;
     st.cursor = ScanCursor::default();
     st.selected = None;
     st.rename = None;
@@ -153,12 +296,23 @@ fn on_create(inst: &mut Instance, key: String) {
 
 // ---- selection --------------------------------------------------------------------------------
 
+/// Selects exactly one key.
 fn select(inst: &mut Instance, idx: usize) {
+    inst.keys.multi.clear();
+    set_primary(inst, idx);
+    inst.keys.anchor = inst.keys.selected.and_then(|i| row_of(&inst.keys, i));
+}
+
+/// Makes `items[idx]` the primary selection (the key the content pane shows) and adds it to the
+/// selected set.
+fn set_primary(inst: &mut Instance, idx: usize) {
     let key = inst.keys.items.get(idx).map(|i| i.key.clone());
     match key {
         Some(k) => {
             inst.keys.selected = Some(idx);
+            inst.keys.multi.insert(k.clone());
             inst.selected_key = Some(k);
+            ensure_rows(&mut inst.keys);
             ensure_visible(&mut inst.keys, idx);
         }
         None => {
@@ -168,8 +322,48 @@ fn select(inst: &mut Instance, idx: usize) {
     }
 }
 
+/// Ctrl/Cmd-click: adds the key to the selection, or takes it out.
+fn toggle_select(inst: &mut Instance, idx: usize) {
+    let Some(key) = inst.keys.items.get(idx).map(|i| i.key.clone()) else { return };
+    if inst.keys.multi.contains(&key) && inst.keys.multi.len() > 1 {
+        inst.keys.multi.remove(&key);
+        if inst.keys.selected == Some(idx) {
+            let next = inst.keys.items.iter().position(|i| inst.keys.multi.contains(&i.key));
+            if let Some(n) = next {
+                set_primary(inst, n);
+            }
+        }
+    } else {
+        set_primary(inst, idx);
+    }
+    inst.keys.anchor = row_of(&inst.keys, idx);
+}
+
+/// Shift-click: selects every key between the anchor row and `row`.
+fn range_select(inst: &mut Instance, row: usize, idx: usize) {
+    let from = inst.keys.anchor.unwrap_or(row).min(inst.keys.rows.len().saturating_sub(1));
+    let (a, b) = (from.min(row), from.max(row));
+    let keys: Vec<String> = inst.keys.rows[a..=b.min(inst.keys.rows.len() - 1)]
+        .iter()
+        .filter_map(|r| match r {
+            Row::Key { idx, .. } => inst.keys.items.get(*idx).map(|i| i.key.clone()),
+            Row::Folder { .. } => None,
+        })
+        .collect();
+    inst.keys.multi = keys.into_iter().collect();
+    set_primary(inst, idx);
+}
+
+fn select_all(inst: &mut Instance) {
+    inst.keys.multi = inst.keys.items.iter().map(|i| i.key.clone()).collect();
+    if inst.keys.selected.is_none() && !inst.keys.items.is_empty() {
+        set_primary(inst, 0);
+    }
+}
+
 fn ensure_visible(st: &mut KeysState, idx: usize) {
-    let top = idx as f32 * ROW_H;
+    let Some(row) = row_of(st, idx) else { return };
+    let top = row as f32 * ROW_H;
     let bottom = top + ROW_H;
     if top < st.scroll_y {
         st.scroll_set = Some(top);
@@ -219,6 +413,8 @@ fn delete_flow(cx: &mut Cx, key: String) {
         }
         if let Some(idx) = position(inst, &key) {
             inst.keys.items.remove(idx);
+            inst.keys.rev += 1;
+            ensure_rows(&mut inst.keys);
             let len_after = inst.keys.items.len() as isize;
             let next = if idx as isize >= len_after - 1 { idx as isize - 1 } else { idx as isize };
             if next < 0 {
@@ -229,6 +425,91 @@ fn delete_flow(cx: &mut Cx, key: String) {
             }
         }
         send(inst, Op::Delete(key.clone()), Pending::Delete);
+    });
+}
+
+/// Deletes several keys after one confirm. `what` describes them in the dialog.
+fn delete_many_flow(cx: &mut Cx, keys: Vec<String>, what: String) {
+    if keys.is_empty() {
+        return;
+    }
+    let spec = ModalSpec::confirm(
+        &format!("Delete {} keys?", keys.len()),
+        "Delete",
+        format!("Are you sure you want to delete {what}? This action cannot be undone."),
+    );
+    cx.modal(spec, move |inst, _cx, out| {
+        if !out.is_ok() {
+            return;
+        }
+        let gone: HashSet<&String> = keys.iter().collect();
+        inst.keys.items.retain(|i| !gone.contains(&i.key));
+        inst.keys.rev += 1;
+        inst.keys.multi.clear();
+        inst.keys.anchor = None;
+        inst.keys.selected = None;
+        inst.selected_key = None;
+        send(inst, Op::DeleteMany(keys.clone()), Pending::DeleteMany);
+    });
+}
+
+/// Keys loaded under a tree folder.
+fn keys_under(inst: &Instance, path: &str) -> Vec<String> {
+    inst.keys.items.iter().filter(|i| i.key.starts_with(path)).map(|i| i.key.clone()).collect()
+}
+
+fn export_flow(inst: &mut Instance, cx: &mut Cx, keys: Vec<String>) {
+    if keys.is_empty() {
+        cx.alert("Select the keys to export first.");
+        return;
+    }
+    send(inst, Op::DumpKeys(keys), Pending::Export);
+}
+
+fn server_label(inst: &Instance) -> String {
+    inst.info.as_deref().map(|i| format!("{} {}", i.server, i.version)).unwrap_or_default()
+}
+
+fn save_export(inst: &Instance, cx: &mut Cx, items: &[DumpedKey]) {
+    if items.is_empty() {
+        cx.alert("None of the selected keys exist any more.");
+        return;
+    }
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Export Keys")
+        .set_file_name("medis-keys.json")
+        .add_filter("JSON", &["json"])
+        .save_file()
+    else {
+        return;
+    };
+    match std::fs::write(&path, transfer::encode_keys(&server_label(inst), items)) {
+        Ok(()) => cx.alert(format!("Exported {} keys to {}", items.len(), path.display())),
+        Err(e) => cx.alert(format!("Could not write {}: {e}", path.display())),
+    }
+}
+
+fn import_flow(cx: &mut Cx) {
+    let Some(path) = rfd::FileDialog::new().set_title("Import Keys").add_filter("JSON", &["json"]).pick_file() else {
+        return;
+    };
+    let items = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| transfer::decode_keys(&t)) {
+        Ok(items) => items,
+        Err(e) => {
+            cx.alert(format!("Could not import {}: {e}", path.display()));
+            return;
+        }
+    };
+    let spec = ModalSpec::form(
+        "",
+        "Import",
+        &format!("Import {} keys into this database?", items.len()),
+        vec![Field::flag("Replace existing keys:", false)],
+    );
+    cx.modal(spec, move |inst, _cx, out| {
+        if out.is_ok() {
+            send(inst, Op::RestoreKeys { items: items.clone(), replace: out.flag(0) }, Pending::Import);
+        }
     });
 }
 
@@ -301,6 +582,7 @@ fn on_reply(inst: &mut Instance, cx: &mut Cx, pending: Pending, result: &Result<
             }
         }
         Pending::Rename { old, new } => {
+            inst.keys.rev += 1;
             if let Some(mut idx) = position(inst, &old) {
                 inst.keys.items[idx].key = new.clone();
                 let dup = inst.keys.items.iter().enumerate().position(|(j, k)| j != idx && k.key == new);
@@ -315,7 +597,22 @@ fn on_reply(inst: &mut Instance, cx: &mut Cx, pending: Pending, result: &Result<
             inst.selected_key = Some(new);
             inst.content_version += 1;
         }
-        Pending::Delete | Pending::Expire => inst.content_version += 1,
+        Pending::Delete | Pending::Expire | Pending::DeleteMany => inst.content_version += 1,
+        Pending::Export => {
+            if let Reply::Dump(items) = reply {
+                save_export(inst, cx, items);
+            }
+        }
+        Pending::Import => {
+            if let Reply::Restored { ok, failed } = reply {
+                let mut msg = format!("Imported {ok} keys.");
+                if let Some((key, err)) = failed.first() {
+                    msg.push_str(&format!(" {} could not be imported (\"{key}\": {err}).", failed.len()));
+                }
+                cx.alert(msg);
+                refresh(inst);
+            }
+        }
         Pending::Pttl(key) => {
             let current = if let Reply::Int(n) = reply { *n } else { -1 };
             let spec = ModalSpec::form("", "Set Expiration", "", vec![Field::number("PTTL (ms):", Some(current as f64))]);
@@ -336,6 +633,7 @@ pub fn handle_evt(inst: &mut Instance, cx: &mut Cx, evt: &Evt) {
         Evt::ScanBatch { id, keys, cursor } if inst.keys.scan_id == Some(*id) => {
             let st = &mut inst.keys;
             st.items.extend(keys.iter().cloned());
+            st.rev += 1;
             st.cursor = cursor.clone();
             if !st.auto_selected && inst.selected_key.is_none() && !inst.keys.items.is_empty() {
                 inst.keys.auto_selected = true;
@@ -369,11 +667,26 @@ enum MenuAct {
     Expire,
     Rename,
     Duplicate,
+    Export,
     Delete,
+}
+
+#[derive(Clone)]
+enum FolderAct {
+    Toggle,
+    SelectAll,
+    Delete,
+    Export,
+    CopyPrefix,
 }
 
 #[derive(Default)]
 struct Events {
+    /// Row and modifiers of a click on a key row.
+    click_row: Option<(usize, Modifiers)>,
+    folder: Option<(String, FolderAct)>,
+    delete_selected: bool,
+    export_selected: bool,
     click: Option<usize>,
     dbl: Option<usize>,
     secondary: Option<usize>,
@@ -390,8 +703,10 @@ pub fn show(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
 
     if !inst.keys.started {
         inst.keys.started = true;
+        inst.keys.tree = cx.storage.load_settings().tree_view;
         refresh(inst);
     }
+    ensure_rows(&mut inst.keys);
     if let Some(k) = inst.keys.reselect.take() {
         inst.selected_key = Some(k);
     }
@@ -437,22 +752,50 @@ fn keyboard(inst: &mut Instance, cx: &mut Cx) {
     if copy && let Some(k) = &inst.selected_key {
         ctx.copy_text(k.clone());
     }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+        select_all(inst);
+    }
     let up = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
     let down = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
-    let len = inst.keys.items.len();
-    if (up || down) && len > 0 {
-        let next = match (inst.keys.selected, down) {
-            (None, _) => 0,
-            (Some(i), true) => (i + 1).min(len - 1),
-            (Some(i), false) => i.saturating_sub(1),
+    if up || down {
+        // Move over the visible key rows (folders are skipped).
+        let st = &inst.keys;
+        let key_idx = |r: &Row| if let Row::Key { idx, .. } = r { Some(*idx) } else { None };
+        let cur = st.selected.and_then(|i| row_of(st, i));
+        let next = match (cur, down) {
+            (None, _) => st.rows.iter().find_map(key_idx),
+            (Some(r), true) => st.rows[r + 1..].iter().find_map(key_idx).or(st.selected),
+            (Some(r), false) => st.rows[..r].iter().rev().find_map(key_idx).or(st.selected),
         };
-        select(inst, next);
+        if let Some(n) = next {
+            select(inst, n);
+        }
     }
     let del = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace))
         || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete));
-    if del && let Some(k) = inst.selected_key.clone() {
+    if del {
+        delete_selection(inst, cx);
+    }
+}
+
+/// Deletes the selection: the usual single-key confirm, or one confirm for all of them.
+fn delete_selection(inst: &mut Instance, cx: &mut Cx) {
+    let keys = selected_keys(&inst.keys);
+    if keys.len() > 1 {
+        let what = format!("the {} selected keys", keys.len());
+        delete_many_flow(cx, keys, what);
+    } else if let Some(k) = inst.selected_key.clone() {
         delete_flow(cx, k);
     }
+}
+
+fn set_tree(inst: &mut Instance, cx: &Cx, on: bool) {
+    inst.keys.tree = on;
+    inst.keys.anchor = None;
+    inst.keys.scroll_set = Some(0.0);
+    let mut settings = cx.storage.load_settings();
+    settings.tree_view = on;
+    let _ = cx.storage.save_settings(&settings);
 }
 
 fn pattern_bar(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx, now: f64) {
@@ -536,14 +879,74 @@ fn header_bar(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
     if widgets::reload_button(&mut child, &pal).on_hover_text("Reload keys").clicked() {
         refresh(inst);
     }
+    if widgets::tree_button(&mut child, &pal, inst.keys.tree).clicked() {
+        let on = !inst.keys.tree;
+        set_tree(inst, cx, on);
+    }
+    let more = widgets::more_button(&mut child, &pal);
+    let n_sel = inst.keys.multi.len();
+    let mut act = None;
+    egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
+        ui.set_min_width(210.0);
+        if ui.button("Select All Loaded Keys").clicked() {
+            act = Some(0);
+        }
+        if ui.add_enabled(n_sel > 1, egui::Button::new(format!("Delete {n_sel} Selected Keys..."))).clicked() {
+            act = Some(1);
+        }
+        ui.separator();
+        if ui.add_enabled(n_sel > 0, egui::Button::new(format!("Export {n_sel} Selected Keys..."))).clicked() {
+            act = Some(2);
+        }
+        if ui.button("Import Keys...").clicked() {
+            act = Some(3);
+        }
+        if inst.keys.tree {
+            ui.separator();
+            if ui.button("Expand All Folders").clicked() {
+                act = Some(4);
+            }
+            if ui.button("Collapse All Folders").clicked() {
+                act = Some(5);
+            }
+        }
+    });
+    match act {
+        Some(0) => select_all(inst),
+        Some(1) => delete_selection(inst, cx),
+        Some(2) => {
+            let keys = selected_keys(&inst.keys);
+            export_flow(inst, cx, keys);
+        }
+        Some(3) => import_flow(cx),
+        Some(4) => {
+            let mut open = HashSet::new();
+            for item in &inst.keys.items {
+                for (i, _) in item.key.match_indices(SEP) {
+                    open.insert(item.key[..i + SEP.len_utf8()].to_string());
+                }
+            }
+            inst.keys.open = open;
+            inst.keys.rev += 1;
+        }
+        Some(5) => {
+            inst.keys.open.clear();
+            inst.keys.rev += 1;
+        }
+        _ => {}
+    }
 }
 
 fn list(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
     let pal = cx.pal;
     let lid = list_id(inst.id);
     let focused = cx.ctx.memory(|m| m.has_focus(lid));
+    ensure_rows(&mut inst.keys);
     let more_row = inst.keys.cursor.has_more() || inst.keys.scanning;
-    let total = inst.keys.items.len() + usize::from(more_row);
+    let n_rows = inst.keys.rows.len();
+    let total = n_rows + usize::from(more_row);
+    let tree = inst.keys.tree;
+    let n_sel = inst.keys.multi.len();
     let mut rename = inst.keys.rename.take();
     let mut ev = Events::default();
     let selected = inst.keys.selected;
@@ -561,10 +964,12 @@ fn list(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
         area = area.vertical_scroll_offset(y);
     }
     let items = &inst.keys.items;
+    let rows = &inst.keys.rows;
+    let multi = &inst.keys.multi;
     let out = area.show_rows(ui, ROW_H, total, |ui, range| {
-        for i in range {
+        for row in range {
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::CLICK);
-            if i >= items.len() {
+            if row >= n_rows {
                 let col = if scanning { pal.text_faint } else { pal.text_dim };
                 if resp.hovered() && !scanning {
                     ui.painter().rect_filled(rect, 0.0, pal.hover);
@@ -581,8 +986,16 @@ fn list(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
                 }
                 continue;
             }
-            let item = &items[i];
-            let is_sel = selected == Some(i);
+            let (i, depth, label_from) = match &rows[row] {
+                Row::Key { idx, depth, label } => (*idx, *depth, *label),
+                Row::Folder { path, name, depth, count, open } => {
+                    folder_row(ui, rect, &resp, &pal, path, name, *depth, *count, *open, &mut ev);
+                    continue;
+                }
+            };
+            let Some(item) = items.get(i) else { continue };
+            let indent = if tree { depth as f32 * INDENT + INDENT } else { 0.0 };
+            let is_sel = selected == Some(i) || multi.contains(&item.key);
             // The row is painted by hand, so describe it for screen readers (and the GUI tests).
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, is_sel, &item.key));
             let (bg, fg) = if is_sel && focused {
@@ -597,16 +1010,17 @@ fn list(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
             if let Some(bg) = bg {
                 ui.painter().rect_filled(rect, 0.0, bg);
             }
-            paint_badge(ui, rect, &item.ktype);
+            paint_badge(ui, rect.translate(Vec2::new(indent, 0.0)), &item.ktype);
 
             let name_rect = Rect::from_min_max(
-                Pos2::new(rect.left() + TYPE_COL + 2.0, rect.top()),
+                Pos2::new(rect.left() + indent + TYPE_COL + 2.0, rect.top()),
                 Pos2::new(rect.right() - 8.0, rect.bottom()),
             );
             match rename.as_mut().filter(|r| r.idx == i) {
                 Some(r) => rename_edit(ui, name_rect, r, &mono, &mut ev, ui.scope_id().with(i)),
                 None => {
-                    let mut job = LayoutJob::simple_singleline(item.key.clone(), mono.clone(), fg);
+                    let label = item.key.get(label_from..).unwrap_or(&item.key).to_string();
+                    let mut job = LayoutJob::simple_singleline(label, mono.clone(), fg);
                     job.wrap.max_width = name_rect.width();
                     job.wrap.max_rows = 1;
                     job.wrap.break_anywhere = true;
@@ -618,6 +1032,7 @@ fn list(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
 
             if resp.clicked() {
                 ev.click = Some(i);
+                ev.click_row = Some((row, ui.input(|inp| inp.modifiers)));
             }
             if resp.double_clicked() {
                 ev.dbl = Some(i);
@@ -625,8 +1040,20 @@ fn list(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
             if resp.secondary_clicked() {
                 ev.secondary = Some(i);
             }
+            let in_multi = n_sel > 1 && multi.contains(&item.key);
             resp.context_menu(|ui| {
                 ui.set_min_width(180.0);
+                if in_multi {
+                    if ui.button(format!("Export {n_sel} Keys...")).clicked() {
+                        ev.export_selected = true;
+                        ui.close();
+                    }
+                    if ui.button(format!("Delete {n_sel} Keys...")).clicked() {
+                        ev.delete_selected = true;
+                        ui.close();
+                    }
+                    return;
+                }
                 let entries = [
                     ("Copy to Clipboard", MenuAct::Copy),
                     ("Reload", MenuAct::Reload),
@@ -634,6 +1061,7 @@ fn list(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
                     ("Set expiration", MenuAct::Expire),
                     ("Rename Key...", MenuAct::Rename),
                     ("Duplicate Key...", MenuAct::Duplicate),
+                    ("Export Key...", MenuAct::Export),
                     ("Delete", MenuAct::Delete),
                 ];
                 for (label, act) in entries {
@@ -673,6 +1101,63 @@ fn list(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
     inst.keys.scroll_y = scroll_y;
 
     apply_events(inst, cx, ev);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn folder_row(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    resp: &egui::Response,
+    pal: &crate::ui::theme::Palette,
+    path: &str,
+    name: &str,
+    depth: u16,
+    count: usize,
+    open: bool,
+    ev: &mut Events,
+) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Folder {path}")));
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0.0, pal.hover);
+    }
+    let x = rect.left() + depth as f32 * INDENT + 12.0;
+    widgets::paint_chevron(ui.painter(), Pos2::new(x, rect.center().y), open, pal.text_dim);
+    let count_text = count.to_string();
+    let count_w = count_text.len() as f32 * 7.0 + 14.0;
+    ui.painter().text(
+        Pos2::new(rect.right() - 10.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        count_text,
+        FontId::proportional(11.0),
+        pal.text_faint,
+    );
+    let name_rect = Rect::from_min_max(Pos2::new(x + 10.0, rect.top()), Pos2::new(rect.right() - count_w, rect.bottom()));
+    let mut job = LayoutJob::simple_singleline(name.to_string(), FontId::monospace(12.0), pal.text);
+    job.wrap.max_width = name_rect.width();
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    let pos = Pos2::new(name_rect.left(), name_rect.center().y - galley.size().y / 2.0);
+    ui.painter().with_clip_rect(name_rect).galley(pos, galley, pal.text);
+
+    if resp.clicked() {
+        ev.folder = Some((path.to_string(), FolderAct::Toggle));
+    }
+    resp.context_menu(|ui| {
+        ui.set_min_width(200.0);
+        let entries = [
+            (format!("Select {count} Keys"), FolderAct::SelectAll),
+            ("Copy Prefix".to_string(), FolderAct::CopyPrefix),
+            (format!("Export {count} Keys..."), FolderAct::Export),
+            (format!("Delete {count} Keys..."), FolderAct::Delete),
+        ];
+        for (label, act) in entries {
+            if ui.button(label).clicked() {
+                ev.folder = Some((path.to_string(), act));
+                ui.close();
+            }
+        }
+    });
 }
 
 fn paint_badge(ui: &egui::Ui, row: Rect, ktype: &str) {
@@ -723,11 +1208,64 @@ fn rename_edit(ui: &mut egui::Ui, rect: Rect, r: &mut Rename, font: &FontId, ev:
 
 fn apply_events(inst: &mut Instance, cx: &mut Cx, ev: Events) {
     let lid = list_id(inst.id);
-    if let Some(i) = ev.secondary.or(ev.click) {
+    if let Some((path, act)) = ev.folder {
         cx.ctx.memory_mut(|m| m.request_focus(lid));
-        if inst.keys.selected != Some(i) {
+        match act {
+            FolderAct::Toggle => {
+                if !inst.keys.open.remove(&path) {
+                    inst.keys.open.insert(path);
+                }
+                inst.keys.rev += 1;
+                inst.keys.anchor = None;
+            }
+            FolderAct::SelectAll => {
+                let keys = keys_under(inst, &path);
+                let first = keys.first().and_then(|k| position(inst, k));
+                inst.keys.multi = keys.into_iter().collect();
+                if let Some(i) = first {
+                    set_primary(inst, i);
+                }
+            }
+            FolderAct::CopyPrefix => cx.ctx.copy_text(path),
+            FolderAct::Export => {
+                let keys = keys_under(inst, &path);
+                export_flow(inst, cx, keys);
+            }
+            FolderAct::Delete => {
+                let keys = keys_under(inst, &path);
+                let what = format!("the {} loaded keys under \"{path}\"", keys.len());
+                delete_many_flow(cx, keys, what);
+            }
+        }
+        return;
+    }
+    if ev.delete_selected {
+        delete_selection(inst, cx);
+        return;
+    }
+    if ev.export_selected {
+        let keys = selected_keys(&inst.keys);
+        export_flow(inst, cx, keys);
+        return;
+    }
+    if let Some(i) = ev.secondary {
+        cx.ctx.memory_mut(|m| m.request_focus(lid));
+        let key = inst.keys.items.get(i).map(|k| k.key.clone());
+        // A right-click inside a multi-selection keeps it; anywhere else selects that row.
+        if !key.is_some_and(|k| inst.keys.multi.len() > 1 && inst.keys.multi.contains(&k)) && inst.keys.selected != Some(i) {
+            select(inst, i);
+        }
+    } else if let (Some(i), Some((row, mods))) = (ev.click, ev.click_row) {
+        cx.ctx.memory_mut(|m| m.request_focus(lid));
+        if mods.shift {
+            range_select(inst, row, i);
+        } else if mods.command {
+            toggle_select(inst, i);
+        } else if inst.keys.selected != Some(i) || inst.keys.multi.len() > 1 {
             // Choosing another row also ends a rename of the old one.
             select(inst, i);
+        } else {
+            inst.keys.anchor = Some(row);
         }
     }
     if let Some(end) = ev.rename_end {
@@ -752,7 +1290,59 @@ fn apply_events(inst: &mut Instance, cx: &mut Cx, ev: Events) {
             MenuAct::Expire => send(inst, Op::Pttl(key.clone()), Pending::Pttl(key)),
             MenuAct::Rename => start_rename(inst, i),
             MenuAct::Duplicate => duplicate_flow(cx, key),
+            MenuAct::Export => export_flow(inst, cx, vec![key]),
             MenuAct::Delete => delete_flow(cx, key),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items(keys: &[&str]) -> Vec<KeyItem> {
+        keys.iter().map(|k| KeyItem { key: k.to_string(), ktype: "string".into() }).collect()
+    }
+
+    fn describe(rows: &[Row], items: &[KeyItem]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                Row::Folder { name, depth, count, open, .. } => format!("{}[{name}] {count}{}", "  ".repeat(*depth as usize), if *open { " open" } else { "" }),
+                Row::Key { idx, depth, label } => format!("{}{}", "  ".repeat(*depth as usize), &items[*idx].key[*label..]),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn natural_order() {
+        let mut v = vec!["key:10", "key:2", "key:1", "a", "key:02", "b10", "b9"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["a", "b9", "b10", "key:1", "key:02", "key:2", "key:10"]);
+    }
+
+    #[test]
+    fn flat_rows_keep_scan_order() {
+        let it = items(&["b", "a:1", "a:2"]);
+        assert_eq!(describe(&build_rows(&it, false, &HashSet::new()), &it), ["b", "a:1", "a:2"]);
+    }
+
+    #[test]
+    fn tree_rows() {
+        let it = items(&["user:10", "plain", "user:2", "session:only", "user:1", "user:meta:a", "user:meta:b", "a.b"]);
+        let mut open = HashSet::new();
+        // Closed: one folder for the three-or-more `user:` keys; a prefix with a single key stays
+        // a plain row; folders come first.
+        assert_eq!(describe(&build_rows(&it, true, &open), &it), ["[user] 5", "a.b", "plain", "session:only"]);
+        open.insert("user:".to_string());
+        assert_eq!(
+            describe(&build_rows(&it, true, &open), &it),
+            ["[user] 5 open", "  [meta] 2", "  1", "  2", "  10", "a.b", "plain", "session:only"]
+        );
+        open.insert("user:meta:".to_string());
+        let rows = build_rows(&it, true, &open);
+        assert_eq!(describe(&rows, &it)[1..4], ["  [meta] 2 open", "    a", "    b"]);
+        // Every key is reachable exactly once when everything is open.
+        let keys = rows.iter().filter(|r| matches!(r, Row::Key { .. })).count();
+        assert_eq!(keys, it.len());
     }
 }

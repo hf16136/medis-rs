@@ -81,6 +81,8 @@ const SETTINGS: &str = "settings.json";
 pub struct Settings {
     /// `"system"`, `"light"` or `"dark"`; `None` = never chosen (follow the system).
     pub theme: Option<String>,
+    /// Show the key list as a tree (folders by `:`).
+    pub tree_view: bool,
 }
 
 /// Most terminal commands kept per connection by [`Storage::save_history`].
@@ -405,7 +407,7 @@ mod tests {
     fn settings_round_trip() {
         let (_d, s) = store();
         assert_eq!(s.load_settings(), Settings::default());
-        s.save_settings(&Settings { theme: Some("dark".into()) }).unwrap();
+        s.save_settings(&Settings { theme: Some("dark".into()), ..Default::default() }).unwrap();
         assert_eq!(s.load_settings().theme.as_deref(), Some("dark"));
     }
 

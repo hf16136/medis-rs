@@ -64,7 +64,11 @@ pub fn show(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
     ui.spacing_mut().item_spacing.x = 0.0;
     let text = |s: String| RichText::new(s).size(12.0).color(pal.text_dim);
     if let Some(n) = st.cf_len.filter(|n| *n > 0) {
-        let unit = if st.cf_type == "string" { "Bytes" } else { "Members" };
+        let unit = match st.cf_type.as_str() {
+            "string" => "Bytes",
+            "stream" => "Entries",
+            _ => "Members",
+        };
         ui.add_space(5.0);
         ui.label(text(format!("{unit}: {n}")));
         ui.add_space(5.0);

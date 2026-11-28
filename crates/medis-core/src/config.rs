@@ -54,6 +54,19 @@ pub struct ClusterConfig {
     pub nodes: Vec<String>,
 }
 
+/// Redis Sentinel options. When enabled, `host:port` of the connection is a Sentinel; the app asks
+/// it for the current master of `master_name` and connects there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SentinelConfig {
+    /// Connect through Sentinel.
+    pub enabled: bool,
+    /// Name of the monitored master (e.g. `mymaster`).
+    pub master_name: String,
+    /// Password of the Sentinel itself (often empty even when the data nodes need one).
+    pub password: String,
+}
+
 /// One connection definition: a favorite or the quick-connect form.
 ///
 /// `port` and `ssh_port` are strings, as in the original, so that an empty form field means
@@ -130,6 +143,28 @@ pub struct ConnectionConfig {
     pub tls: TlsConfig,
     /// Cluster options (port addition).
     pub cluster: ClusterConfig,
+    /// Sentinel options.
+    pub sentinel: SentinelConfig,
+    /// Refuse every command that writes (a safety net for production servers).
+    #[serde(rename = "readOnly")]
+    pub read_only: bool,
+    /// Colour tag shown next to the favorite and on its tab: one of [`COLOR_TAGS`], or empty.
+    pub color: String,
+}
+
+/// The colour tags a connection can carry (name, RGB).
+pub const COLOR_TAGS: [(&str, [u8; 3]); 6] = [
+    ("red", [0xe5, 0x48, 0x4d]),
+    ("orange", [0xf0, 0x8c, 0x2e]),
+    ("yellow", [0xe2, 0xb9, 0x1c]),
+    ("green", [0x3f, 0xa8, 0x5a]),
+    ("blue", [0x3b, 0x82, 0xf6]),
+    ("purple", [0x8b, 0x5c, 0xf6]),
+];
+
+/// RGB of a colour tag name (`None` for empty/unknown).
+pub fn color_tag(name: &str) -> Option<[u8; 3]> {
+    COLOR_TAGS.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
 }
 
 impl Default for ConnectionConfig {
@@ -158,6 +193,9 @@ impl Default for ConnectionConfig {
             ssh_port: String::new(),
             tls: TlsConfig::default(),
             cluster: ClusterConfig::default(),
+            sentinel: SentinelConfig::default(),
+            read_only: false,
+            color: String::new(),
         }
     }
 }

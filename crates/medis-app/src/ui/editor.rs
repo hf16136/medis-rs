@@ -24,7 +24,7 @@
 use egui::text_edit::TextBuffer;
 use egui::{Align, Align2, Color32, FontId, Frame, Id, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2};
 use medis_core::Evt;
-use medis_core::editor::{INVALID_JSON, Mode, Modes, encode_for_save, format_json};
+use medis_core::editor::{ALL_MODES, Compression, INVALID_JSON, Mode, Modes, encode_compressed, encode_for_save, format_json};
 
 use crate::instance::{Cx, Instance};
 use crate::ui::theme::primary_button;
@@ -38,13 +38,17 @@ const WRAP_MIN_WIDTH: f32 = 372.0;
 /// Beautify / Minify need more room than the Wrapping checkbox: Save + both + mode + wrapping.
 const FORMAT_MIN_WIDTH: f32 = 500.0;
 const BAR_HEIGHT: f32 = 36.0;
-const MODES: [Mode; 3] = [Mode::Raw, Mode::Json, Mode::MessagePack];
+const MODES: [Mode; N_MODES] = ALL_MODES;
+const N_MODES: usize = 6;
 
 fn idx(mode: Mode) -> usize {
     match mode {
         Mode::Raw => 0,
         Mode::Json => 1,
         Mode::MessagePack => 2,
+        Mode::Hex => 3,
+        Mode::Base64 => 4,
+        Mode::Compressed => 5,
     }
 }
 
@@ -53,7 +57,15 @@ fn mode_label(mode: Mode) -> &'static str {
         Mode::Raw => "Raw",
         Mode::Json => "JSON",
         Mode::MessagePack => "MessagePack",
+        Mode::Hex => "Hex",
+        Mode::Base64 => "Base64",
+        Mode::Compressed => "Gzip",
     }
+}
+
+/// Modes whose text is JSON (Beautify / Minify apply).
+fn is_json_mode(mode: Mode) -> bool {
+    matches!(mode, Mode::Json | Mode::MessagePack)
 }
 
 /// State of this module, stored in `Instance::editor`. Reset (`Default`) on every connect.
@@ -65,9 +77,13 @@ pub struct EditorState {
     /// `Some(total_len)` when the value is too large to edit and only a preview is shown.
     preview: Option<usize>,
     /// The text each mode started with; `None` = the mode is unavailable.
-    base: [Option<String>; 3],
+    base: [Option<String>; N_MODES],
     /// The edit buffers.
-    bufs: [String; 3],
+    bufs: [String; N_MODES],
+    /// How the loaded value is compressed (for the Gzip mode).
+    compression: Option<Compression>,
+    /// The caller cannot store edits (e.g. a stream entry): no Save button.
+    read_only: bool,
     mode: Mode,
     dirty: bool,
     wrap: bool,
@@ -83,6 +99,8 @@ impl Default for EditorState {
             preview: None,
             base: Default::default(),
             bufs: Default::default(),
+            compression: None,
+            read_only: false,
             mode: Mode::Raw,
             dirty: false,
             wrap: true,
@@ -93,7 +111,7 @@ impl Default for EditorState {
 
 impl EditorState {
     fn recompute_dirty(&mut self) {
-        self.dirty = (0..3).any(|i| self.base[i].as_deref().is_some_and(|b| b != self.bufs[i]));
+        self.dirty = (0..N_MODES).any(|i| self.base[i].as_deref().is_some_and(|b| b != self.bufs[i]));
     }
 }
 
@@ -105,6 +123,8 @@ pub fn load(state: &mut EditorState, value: Option<Vec<u8>>) {
     state.base = Default::default();
     state.bufs = Default::default();
     state.orig = Vec::new();
+    state.compression = None;
+    state.read_only = false;
     let Some(bytes) = value else {
         state.loaded = false;
         state.mode = Mode::Raw;
@@ -121,11 +141,18 @@ pub fn load(state: &mut EditorState, value: Option<Vec<u8>>) {
     }
     let modes = Modes::detect(&bytes);
     state.mode = modes.initial_mode();
-    state.base = [Some(modes.raw), modes.json, modes.messagepack];
-    for i in 0..3 {
+    state.compression = modes.compression;
+    state.base = [Some(modes.raw), modes.json, modes.messagepack, modes.hex, modes.base64, modes.compressed];
+    for i in 0..N_MODES {
         state.bufs[i] = state.base[i].clone().unwrap_or_default();
     }
     state.orig = bytes;
+}
+
+/// Loads a value that can only be looked at (no Save button).
+pub fn load_read_only(state: &mut EditorState, value: Vec<u8>) {
+    load(state, Some(value));
+    state.read_only = true;
 }
 
 /// Marks the current text as saved (clears the dirty flag) after the caller's write succeeded.
@@ -152,7 +179,10 @@ fn encode(st: &EditorState) -> Result<Vec<u8>, String> {
     if st.mode == Mode::Raw && st.base[0].as_deref() == Some(st.bufs[0].as_str()) {
         return Ok(st.orig.clone());
     }
-    encode_for_save(st.mode, &st.bufs[i])
+    match (st.mode, st.compression) {
+        (Mode::Compressed, Some(kind)) => Ok(encode_compressed(kind, &st.bufs[i])),
+        _ => encode_for_save(st.mode, &st.bufs[i]),
+    }
 }
 
 /// Draws the editor. Returns the encoded bytes in the frame the user saves.
@@ -163,7 +193,8 @@ pub fn show(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) -> Option<Vec<u8>> {
     let pal = cx.pal;
     let inst_id = inst.id;
     let st = &mut inst.editor;
-    let editable = st.preview.is_none();
+    let editable = st.preview.is_none() && !st.read_only;
+    let read_only = st.read_only;
     let mut save = editable && !cx.blocked && ui.ctx().input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
     let mut alert: Option<String> = None;
 
@@ -178,7 +209,9 @@ pub fn show(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) -> Option<Vec<u8>> {
             let narrow = r.width() + 20.0 < WRAP_MIN_WIDTH;
             let compact = r.width() + 20.0 < FORMAT_MIN_WIDTH;
             ui.horizontal_centered(|ui| {
-                if ui.add_enabled(editable && st.dirty, primary_button(&pal, "Save Changes")).clicked() {
+                if read_only {
+                    ui.label(RichText::new("Read-only").size(12.0).color(pal.text_dim));
+                } else if ui.add_enabled(editable && st.dirty, primary_button(&pal, "Save Changes")).clicked() {
                     save = true;
                 }
                 if let Some(total) = st.preview {
@@ -187,7 +220,7 @@ pub fn show(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) -> Option<Vec<u8>> {
                             .size(12.0)
                             .color(pal.text_dim),
                     );
-                } else if st.mode != Mode::Raw && !compact {
+                } else if is_json_mode(st.mode) && !compact && !read_only {
                     for (label, beautify) in [("Beautify", true), ("Minify", false)] {
                         if ui.small_button(label).clicked() {
                             let i = idx(st.mode);
@@ -249,7 +282,7 @@ pub fn show(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) -> Option<Vec<u8>> {
 fn text_area(ui: &mut Ui, st: &mut EditorState, pal: &crate::ui::theme::Palette, inst_id: u64) {
     let font: FontId = egui::TextStyle::Monospace.resolve(ui.style());
     let i = idx(st.mode);
-    let editable = st.preview.is_none();
+    let editable = st.preview.is_none() && !st.read_only;
     let wrap = st.wrap;
     let id = Id::unique(("value-editor", inst_id, st.generation, i));
     let avail_h = ui.available_height();

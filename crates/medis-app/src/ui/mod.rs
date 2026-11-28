@@ -2,6 +2,7 @@
 //! `keys`, `content`, `editor`, `terminal`, `config` and `footer` are the connected-phase panels
 //! (see `instance.rs` for the contract).
 
+pub mod analysis;
 pub mod config;
 pub mod connect;
 pub mod content;
@@ -11,6 +12,7 @@ pub mod footer;
 pub mod keys;
 pub mod modal;
 pub mod patterns;
+pub mod pubsub;
 pub mod terminal;
 pub mod theme;
 pub mod widgets;
