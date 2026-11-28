@@ -137,6 +137,7 @@ pub fn show(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) {
             let name = if selected { inst.connect.form.name.as_str() } else { fav.name.as_str() };
             let dragging_this = inst.connect.drag.map(|d| d.from) == Some(i);
             let r = row(ui, &pal, name, selected, RowIcon::Bookmark, dragging_this);
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, format!("Favorite {name}")));
             let color = if selected { inst.connect.form.color.as_str() } else { fav.color.as_str() };
             if let Some([cr, cg, cb]) = medis_core::config::color_tag(color) {
                 let c = Pos2::new(r.rect.right() - 18.0, r.rect.center().y);
@@ -209,12 +210,7 @@ pub fn show(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) {
 
 /// Writes every favorite to a file the user picks. Passwords are included as stored.
 fn export_connections(cx: &mut Cx) {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Export Connections")
-        .set_file_name("medis-connections.json")
-        .add_filter("JSON", &["json"])
-        .save_file()
-    else {
+    let Some(path) = crate::ui::dialogs::save_json("Export Connections", "medis-connections.json") else {
         return;
     };
     let n = cx.favs.list.len();
@@ -229,7 +225,7 @@ fn export_connections(cx: &mut Cx) {
 
 /// Adds the connections of a file to the favorites (each gets a fresh id, nothing is replaced).
 fn import_connections(cx: &mut Cx) {
-    let Some(path) = rfd::FileDialog::new().set_title("Import Connections").add_filter("JSON", &["json"]).pick_file() else {
+    let Some(path) = crate::ui::dialogs::open_json("Import Connections") else {
         return;
     };
     let list = match std::fs::read_to_string(&path)

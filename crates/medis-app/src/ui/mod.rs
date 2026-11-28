@@ -6,6 +6,7 @@ pub mod analysis;
 pub mod config;
 pub mod connect;
 pub mod content;
+pub mod dialogs;
 pub mod editor;
 pub mod favorites;
 pub mod footer;

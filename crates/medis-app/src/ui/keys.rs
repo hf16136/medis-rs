@@ -475,12 +475,7 @@ fn save_export(inst: &Instance, cx: &mut Cx, items: &[DumpedKey]) {
         cx.alert("None of the selected keys exist any more.");
         return;
     }
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Export Keys")
-        .set_file_name("medis-keys.json")
-        .add_filter("JSON", &["json"])
-        .save_file()
-    else {
+    let Some(path) = crate::ui::dialogs::save_json("Export Keys", "medis-keys.json") else {
         return;
     };
     match std::fs::write(&path, transfer::encode_keys(&server_label(inst), items)) {
@@ -490,7 +485,7 @@ fn save_export(inst: &Instance, cx: &mut Cx, items: &[DumpedKey]) {
 }
 
 fn import_flow(cx: &mut Cx) {
-    let Some(path) = rfd::FileDialog::new().set_title("Import Keys").add_filter("JSON", &["json"]).pick_file() else {
+    let Some(path) = crate::ui::dialogs::open_json("Import Keys") else {
         return;
     };
     let items = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| transfer::decode_keys(&t)) {

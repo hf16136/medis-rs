@@ -436,8 +436,7 @@ fn m_select_all_and_bulk_delete() {
     h.get_by_label("Delete").click();
     h.step();
     expect_gone(&mut h, &first);
-    let left: Vec<String> = medis_core::redis::cmd("KEYS").arg(format!("{prefix}*")).query(&mut conn).unwrap();
-    assert!(left.is_empty(), "keys left on the server: {left:?}");
+    expect_server_keys(&mut conn, &prefix, &[]);
 }
 
 #[test]
@@ -519,4 +518,534 @@ fn r_connect_form_has_new_options() {
     h.get_by_label("Color red").click();
     h.run();
     shot(&mut h, "connect-form");
+}
+
+// ---- selection with modifiers, import / export ----------------------------------------------
+
+/// Labels of the visible key rows starting with `prefix`, top to bottom.
+fn rows_in_order(h: &Harness<'_, MedisApp>, prefix: &str) -> Vec<String> {
+    let mut rows: Vec<(f32, String)> = h
+        .query_all_by_label_contains(prefix)
+        .filter_map(|n| {
+            let label = n.accesskit_node().label()?;
+            (label.starts_with(prefix) && n.accesskit_node().role() != Role::TextInput).then(|| (n.rect().top(), label))
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.dedup_by(|a, b| a.1 == b.1);
+    rows.into_iter().map(|r| r.1).collect()
+}
+
+fn server_keys(conn: &mut medis_core::redis::Connection, prefix: &str) -> Vec<String> {
+    let mut keys: Vec<String> = medis_core::redis::cmd("KEYS").arg(format!("{prefix}*")).query(conn).unwrap();
+    keys.sort();
+    keys
+}
+
+/// Waits until the server holds exactly `want` under `prefix` (deletes run in the background).
+fn expect_server_keys(conn: &mut medis_core::redis::Connection, prefix: &str, want: &[String]) {
+    let mut want = want.to_vec();
+    want.sort();
+    let start = Instant::now();
+    loop {
+        let got = server_keys(conn, prefix);
+        if got == want {
+            return;
+        }
+        assert!(start.elapsed() < TIMEOUT, "keys on the server: {got:?}, expected {want:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn click_with(h: &mut Harness<'_, MedisApp>, label: &str, modifiers: egui::Modifiers) {
+    h.get_by_label(label).click_modifiers(modifiers);
+    h.step();
+    h.step();
+}
+
+#[test]
+fn s_ctrl_click_and_shift_click_select_keys() {
+    let Some(mut conn) = side_client() else { return };
+    let prefix = format!("smoke:sel:{}:", uuid::Uuid::new_v4().simple());
+    for i in 0..6 {
+        side(&mut conn, &["SET", &format!("{prefix}{i}"), "x"]);
+    }
+    let Some(mut h) = connected() else { return };
+    filter_to(&mut h, &format!("{prefix}*"), &format!("{prefix}0"));
+    let rows = rows_in_order(&h, &prefix);
+    assert_eq!(rows.len(), 6, "rows: {rows:?}");
+
+    // Ctrl/Cmd-click adds single rows: the 1st and the 4th.
+    click_with(&mut h, &rows[0], egui::Modifiers::NONE);
+    click_with(&mut h, &rows[3], egui::Modifiers::COMMAND);
+    press(&mut h, egui::Key::Delete);
+    expect(&mut h, "Delete 2 keys?");
+    h.get_by_label("Delete").click();
+    h.step();
+    expect_gone(&mut h, &rows[3]);
+    let want: Vec<String> = [1, 2, 4, 5].iter().map(|i| rows[*i].clone()).collect();
+    expect_server_keys(&mut conn, &prefix, &want);
+
+    // Ctrl/Cmd-click on a selected row takes it out again.
+    let rows = rows_in_order(&h, &prefix);
+    assert_eq!(rows.len(), 4);
+    click_with(&mut h, &rows[0], egui::Modifiers::NONE);
+    click_with(&mut h, &rows[1], egui::Modifiers::COMMAND);
+    click_with(&mut h, &rows[2], egui::Modifiers::COMMAND);
+    click_with(&mut h, &rows[1], egui::Modifiers::COMMAND);
+    press(&mut h, egui::Key::Delete);
+    expect(&mut h, "Delete 2 keys?");
+    h.get_by_label("Cancel").click();
+    h.step();
+    h.step();
+
+    // Shift-click selects the range: 1st to 3rd of the remaining four.
+    click_with(&mut h, &rows[0], egui::Modifiers::NONE);
+    click_with(&mut h, &rows[2], egui::Modifiers::SHIFT);
+    press(&mut h, egui::Key::Delete);
+    expect(&mut h, "Delete 3 keys?");
+    h.get_by_label("Delete").click();
+    h.step();
+    expect_gone(&mut h, &rows[0]);
+    expect_server_keys(&mut conn, &prefix, &[rows[3].clone()]);
+    side(&mut conn, &["DEL", &rows[3]]);
+}
+
+#[test]
+fn t_export_and_import_keys_through_the_menu() {
+    use crate::ui::dialogs;
+    let Some(mut conn) = side_client() else { return };
+    let prefix = format!("smoke:xfer:{}:", uuid::Uuid::new_v4().simple());
+    let (s, hkey, l) = (format!("{prefix}str"), format!("{prefix}hash"), format!("{prefix}list"));
+    side(&mut conn, &["SET", &s, "kept exactly", "EX", "3600"]);
+    side(&mut conn, &["HSET", &hkey, "name", "alice", "plan", "pro"]);
+    side(&mut conn, &["RPUSH", &l, "a", "b", "c"]);
+    let file = std::env::temp_dir().join(format!("medis-export-{}.json", uuid::Uuid::new_v4().simple()));
+
+    let Some(mut h) = connected() else { return };
+    filter_to(&mut h, &format!("{prefix}*"), &s);
+    click_with(&mut h, &s, egui::Modifiers::NONE);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    h.step();
+
+    // A cancelled dialog exports nothing.
+    dialogs::set_test_path(None);
+    h.get_by_label("More actions").click();
+    h.step();
+    h.step();
+    h.get_by_label("Export 3 Selected Keys...").click();
+    for _ in 0..20 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!has(&h, "Exported"));
+    assert!(!file.exists());
+
+    // Export to the chosen file.
+    dialogs::set_test_path(Some(file.clone()));
+    h.get_by_label("More actions").click();
+    h.step();
+    h.step();
+    h.get_by_label("Export 3 Selected Keys...").click();
+    expect(&mut h, "Exported 3 keys to");
+    h.get_by_label("OK").click();
+    h.step();
+    h.step();
+    let exported = medis_core::transfer::decode_keys(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let mut names: Vec<&str> = exported.iter().map(|k| k.key.as_str()).collect();
+    names.sort();
+    assert_eq!(names, [hkey.as_str(), l.as_str(), s.as_str()]);
+    assert!(exported.iter().find(|k| k.key == s).unwrap().pttl > 0);
+
+    // Lose the keys, then import the file.
+    side(&mut conn, &["DEL", &s, &hkey, &l]);
+    assert!(server_keys(&mut conn, &prefix).is_empty());
+    h.get_by_label("More actions").click();
+    h.step();
+    h.step();
+    h.get_by_label("Import Keys...").click();
+    expect(&mut h, "Import 3 keys into this database?");
+    h.get_by_label("Import").click();
+    expect(&mut h, "Imported 3 keys.");
+    h.get_by_label("OK").click();
+    h.step();
+
+    let get: String = medis_core::redis::cmd("GET").arg(&s).query(&mut conn).unwrap();
+    assert_eq!(get, "kept exactly");
+    let ttl: i64 = medis_core::redis::cmd("TTL").arg(&s).query(&mut conn).unwrap();
+    assert!(ttl > 3000 && ttl <= 3600, "ttl {ttl}");
+    let plan: String = medis_core::redis::cmd("HGET").arg(&hkey).arg("plan").query(&mut conn).unwrap();
+    assert_eq!(plan, "pro");
+    let items: Vec<String> = medis_core::redis::cmd("LRANGE").arg(&l).arg(0).arg(-1).query(&mut conn).unwrap();
+    assert_eq!(items, ["a", "b", "c"]);
+    // The list was reloaded and shows them again.
+    expect(&mut h, &hkey);
+
+    // Importing over existing keys reports the ones it skipped.
+    h.get_by_label("More actions").click();
+    h.step();
+    h.step();
+    h.get_by_label("Import Keys...").click();
+    expect(&mut h, "Import 3 keys into this database?");
+    h.get_by_label("Import").click();
+    expect(&mut h, "Imported 0 keys. 3 could not be imported");
+
+    // A file that is not an export is refused with a message.
+    h.get_by_label("OK").click();
+    h.step();
+    h.step();
+    std::fs::write(&file, "{\"hello\":1}").unwrap();
+    h.get_by_label("More actions").click();
+    h.step();
+    h.step();
+    h.get_by_label("Import Keys...").click();
+    expect(&mut h, "Could not import");
+
+    dialogs::set_test_path(None);
+    side(&mut conn, &["DEL", &s, &hkey, &l]);
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn u_export_and_import_connections() {
+    use crate::ui::dialogs;
+    medis_core::install_crypto_provider();
+    let dir = std::env::temp_dir().join(format!("medis-conns-{}", uuid::Uuid::new_v4().simple()));
+    let storage = medis_core::storage::Storage::new(dir.clone());
+    let mut fav = medis_core::ConnectionConfig::new_favorite();
+    fav.name = "prod-cache".into();
+    fav.host = "cache.internal".into();
+    fav.password = "s3cret".into();
+    fav.read_only = true;
+    fav.color = "red".into();
+    fav.sentinel.enabled = true;
+    fav.sentinel.master_name = "mymaster".into();
+    storage.create_favorite(fav).unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(1).build().unwrap();
+    let app_storage = medis_core::storage::Storage::new(dir.clone());
+    let mut h = Harness::builder()
+        .with_size(egui::Vec2::new(900.0, 600.0))
+        .with_accessibility_check(false)
+        .build_eframe(move |cc| MedisApp::with_storage(&cc.egui_ctx, rt, app_storage));
+    h.run();
+    expect(&mut h, "Favorite prod-cache");
+
+    let file = std::env::temp_dir().join(format!("medis-conns-{}.json", uuid::Uuid::new_v4().simple()));
+    dialogs::set_test_path(Some(file.clone()));
+    h.get_by_label("Import or export connections").click();
+    h.step();
+    h.step();
+    h.get_by_label("Export Connections...").click();
+    expect(&mut h, "Exported 1 connections to");
+    h.get_by_label("OK").click();
+    h.step();
+    h.step();
+    let exported = medis_core::transfer::decode_connections(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].name, "prod-cache");
+    assert_eq!(exported[0].password, "s3cret");
+    assert!(exported[0].read_only && exported[0].sentinel.enabled);
+    assert_eq!(exported[0].color, "red");
+
+    h.get_by_label("Import or export connections").click();
+    h.step();
+    h.step();
+    h.get_by_label("Import Connections...").click();
+    expect(&mut h, "Imported 1 connections.");
+    let favs = storage.load_favorites();
+    assert_eq!(favs.len(), 2);
+    assert_ne!(favs[0].key, favs[1].key);
+    assert!(favs.iter().all(|f| f.name == "prod-cache" && f.host == "cache.internal" && f.read_only));
+
+    dialogs::set_test_path(None);
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- RedisJSON and hash-field expiration, against a simulated newer server -------------------
+//
+// These need Redis 8 / Redis Stack (JSON) and Redis 7.4+ or Valkey 9+ (HPEXPIRE), which the test
+// server may not be. `ModuleProxy` sits between the app and the real test server: it passes
+// everything through, and answers the few newer commands itself the way the documentation says
+// those servers do. That exercises the app's side (commands sent, replies parsed, dialogs)
+// without claiming anything about a real newer server.
+
+mod proxy {
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    pub struct Shared {
+        /// Key that reports the type `ReJSON-RL`, and its document.
+        pub json_key: String,
+        pub json_doc: String,
+        /// `(key, field)` → PTTL in ms.
+        pub field_ttl: HashMap<(String, String), i64>,
+        /// Every command the proxy answered itself.
+        pub log: Vec<Vec<String>>,
+    }
+
+    pub struct ModuleProxy {
+        pub port: u16,
+        pub shared: Arc<Mutex<Shared>>,
+    }
+
+    fn read_line(r: &mut impl BufRead) -> Option<Vec<u8>> {
+        let mut line = Vec::new();
+        (r.read_until(b'\n', &mut line).ok()? > 0).then_some(line)
+    }
+
+    fn num(line: &[u8]) -> i64 {
+        String::from_utf8_lossy(&line[1..]).trim().parse().unwrap_or(-1)
+    }
+
+    /// One whole RESP value (request or reply), as raw bytes.
+    fn read_value(r: &mut impl BufRead) -> Option<Vec<u8>> {
+        let mut out = read_line(r)?;
+        match out[0] {
+            b'$' | b'=' | b'!' => {
+                let n = num(&out);
+                if n >= 0 {
+                    let mut body = vec![0; n as usize + 2];
+                    r.read_exact(&mut body).ok()?;
+                    out.extend(body);
+                }
+            }
+            b'*' | b'~' | b'>' | b'%' => {
+                let n = num(&out) * if out[0] == b'%' { 2 } else { 1 };
+                for _ in 0..n.max(0) {
+                    out.extend(read_value(r)?);
+                }
+            }
+            _ => {}
+        }
+        Some(out)
+    }
+
+    /// The arguments of a request (`*n` of bulk strings).
+    fn parse_args(raw: &[u8]) -> Vec<String> {
+        let mut r = BufReader::new(raw);
+        let Some(head) = read_line(&mut r) else { return vec![] };
+        (0..num(&head).max(0))
+            .filter_map(|_| {
+                let len = num(&read_line(&mut r)?);
+                let mut body = vec![0; len.max(0) as usize + 2];
+                r.read_exact(&mut body).ok()?;
+                body.truncate(len.max(0) as usize);
+                Some(String::from_utf8_lossy(&body).into_owned())
+            })
+            .collect()
+    }
+
+    fn bulk(s: &str) -> Vec<u8> {
+        format!("${}\r\n{s}\r\n", s.len()).into_bytes()
+    }
+
+    /// The proxy's own answer, or `None` to pass the command through.
+    fn answer(shared: &Mutex<Shared>, args: &[String]) -> Option<Vec<u8>> {
+        let cmd = args.first()?.to_ascii_uppercase();
+        let mut s = shared.lock().unwrap();
+        let key = args.get(1).cloned().unwrap_or_default();
+        let reply = match cmd.as_str() {
+            "TYPE" if key == s.json_key && !key.is_empty() => b"+ReJSON-RL\r\n".to_vec(),
+            "JSON.GET" if key == s.json_key => bulk(&s.json_doc.clone()),
+            "JSON.SET" if key == s.json_key && args.get(2).map(String::as_str) == Some("$") => {
+                // Like the real module: refuse text that is not JSON.
+                match serde_json::from_str::<serde_json::Value>(&args[3]) {
+                    Ok(_) => {
+                        s.json_doc = args[3].clone();
+                        b"+OK\r\n".to_vec()
+                    }
+                    Err(_) => b"-ERR expected value at line 1 column 1\r\n".to_vec(),
+                }
+            }
+            "HPTTL" | "HPERSIST" if args.get(2).map(|a| a.to_ascii_uppercase()) == Some("FIELDS".into()) => {
+                let f = (key, args[4].clone());
+                if cmd == "HPERSIST" {
+                    s.field_ttl.insert(f, -1);
+                    b"*1\r\n:1\r\n".to_vec()
+                } else {
+                    format!("*1\r\n:{}\r\n", s.field_ttl.get(&f).copied().unwrap_or(-1)).into_bytes()
+                }
+            }
+            "HPEXPIRE" if args.get(3).map(|a| a.to_ascii_uppercase()) == Some("FIELDS".into()) => {
+                let ms = args[2].parse().unwrap_or(0);
+                s.field_ttl.insert((key, args[5].clone()), ms);
+                b"*1\r\n:1\r\n".to_vec()
+            }
+            _ => return None,
+        };
+        s.log.push(args.to_vec());
+        Some(reply)
+    }
+
+    fn serve(client: TcpStream, upstream: &str, shared: &Mutex<Shared>) -> Option<()> {
+        let up = TcpStream::connect(upstream).ok()?;
+        let (mut cw, mut uw) = (client.try_clone().ok()?, up.try_clone().ok()?);
+        let (mut cr, mut ur) = (BufReader::new(client), BufReader::new(up));
+        loop {
+            let req = read_value(&mut cr)?;
+            let reply = match answer(shared, &parse_args(&req)) {
+                Some(r) => r,
+                None => {
+                    uw.write_all(&req).ok()?;
+                    read_value(&mut ur)?
+                }
+            };
+            cw.write_all(&reply).ok()?;
+        }
+    }
+
+    impl ModuleProxy {
+        /// Starts a proxy in front of `upstream` (`host:port`).
+        pub fn start(upstream: String, shared: Shared) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let shared = Arc::new(Mutex::new(shared));
+            let s2 = shared.clone();
+            std::thread::spawn(move || {
+                for client in listener.incoming().flatten() {
+                    let (up, s3) = (upstream.clone(), s2.clone());
+                    std::thread::spawn(move || serve(client, &up, &s3));
+                }
+            });
+            Self { port, shared }
+        }
+
+        pub fn log(&self) -> Vec<Vec<String>> {
+            self.shared.lock().unwrap().log.clone()
+        }
+    }
+}
+
+fn wait_until(what: &str, h: &mut Harness<'_, MedisApp>, mut cond: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < TIMEOUT, "timed out waiting for {what}");
+        h.step();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn editor_text(h: &Harness<'_, MedisApp>) -> String {
+    h.query_all_by_role(Role::MultilineTextInput).filter_map(|n| n.accesskit_node().value()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn v_redisjson_document_view() {
+    let Some((host, port)) = redis_addr() else { return };
+    let Some(mut conn) = side_client() else { return };
+    let key = format!("smoke:json:{}", uuid::Uuid::new_v4().simple());
+    // A placeholder so the key shows up in SCAN; the proxy reports it as a JSON document.
+    side(&mut conn, &["SET", &key, "placeholder"]);
+    let p = proxy::ModuleProxy::start(
+        format!("{host}:{port}"),
+        proxy::Shared { json_key: key.clone(), json_doc: r#"{"name":"medis","tags":["a","b"]}"#.into(), ..Default::default() },
+    );
+
+    let mut h = make_harness();
+    connect(&mut h, "127.0.0.1", &p.port.to_string());
+    expect(&mut h, "Keys: ");
+    select_key(&mut h, &key);
+    // Loaded with JSON.GET and pretty-printed.
+    assert!(wait_for(&mut h, "json document", |h| editor_text(h).contains("\"name\": \"medis\"")), "document not shown: {}", editor_text(&h));
+    assert!(p.log().iter().any(|c| c[0] == "JSON.GET" && c[1] == key));
+
+    // Replace the document and save: JSON.SET key $ <minified json>.
+    {
+        let editor = h.query_all_by_role(Role::MultilineTextInput).next().expect("editor");
+        editor.focus();
+    }
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    type_focused(&mut h, r#"{"saved": true, "n": [1, 2]}"#);
+    h.get_by_label("Save Changes").click();
+    wait_until("JSON.SET", &mut h, || p.log().iter().any(|c| c[0] == "JSON.SET"));
+    let set = p.log().into_iter().find(|c| c[0] == "JSON.SET").unwrap();
+    assert_eq!(set[1..], [key.clone(), "$".to_string(), r#"{"saved":true,"n":[1,2]}"#.to_string()]);
+    assert_eq!(p.shared.lock().unwrap().json_doc, r#"{"saved":true,"n":[1,2]}"#);
+    // The placeholder string on the real server was never touched by a string command.
+    let raw: String = medis_core::redis::cmd("GET").arg(&key).query(&mut conn).unwrap();
+    assert_eq!(raw, "placeholder");
+    side(&mut conn, &["DEL", &key]);
+}
+
+/// Opens the field-expiration dialog for `field` of the selected hash.
+fn open_field_expiration(h: &mut Harness<'_, MedisApp>, field: &str) {
+    h.get_by_label(field).click_secondary();
+    h.step();
+    h.step();
+    h.get_by_label("Set Field Expiration...").click();
+    h.step();
+}
+
+#[test]
+fn w_hash_field_expiration() {
+    let Some((host, port)) = redis_addr() else { return };
+    let Some(mut conn) = side_client() else { return };
+    let key = format!("smoke:hfe:{}", uuid::Uuid::new_v4().simple());
+    side(&mut conn, &["HSET", &key, "fieldx", "1", "fieldy", "2"]);
+    let p = proxy::ModuleProxy::start(format!("{host}:{port}"), proxy::Shared::default());
+
+    let mut h = make_harness();
+    connect(&mut h, "127.0.0.1", &p.port.to_string());
+    expect(&mut h, "Keys: ");
+    select_key(&mut h, &key);
+    expect(&mut h, "fieldx");
+
+    // No expiration yet: the dialog starts at -1. Set 5000 ms.
+    open_field_expiration(&mut h, "fieldx");
+    expect(&mut h, "Expiration of the field \"fieldx\"");
+    assert!(p.log().iter().any(|c| c[..] == ["HPTTL", key.as_str(), "FIELDS", "1", "fieldx"]), "{:?}", p.log());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    type_focused(&mut h, "5000");
+    h.get_by_label("Set Expiration").click();
+    wait_until("HPEXPIRE", &mut h, || p.log().iter().any(|c| c[0] == "HPEXPIRE"));
+    let cmd = p.log().into_iter().find(|c| c[0] == "HPEXPIRE").unwrap();
+    assert_eq!(cmd, ["HPEXPIRE", key.as_str(), "5000", "FIELDS", "1", "fieldx"]);
+
+    // The dialog now starts from the stored value; a negative number removes it (HPERSIST).
+    open_field_expiration(&mut h, "fieldx");
+    expect(&mut h, "Expiration of the field \"fieldx\"");
+    assert!(
+        wait_for(&mut h, "current ttl in dialog", |h| {
+            h.query_all_by_role(Role::TextInput).any(|n| n.accesskit_node().value().is_some_and(|v| v.starts_with("5000")))
+        }),
+        "the dialog did not show the current expiration"
+    );
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    type_focused(&mut h, "-1");
+    h.get_by_label("Set Expiration").click();
+    wait_until("HPERSIST", &mut h, || p.log().iter().any(|c| c[0] == "HPERSIST"));
+    let cmd = p.log().into_iter().find(|c| c[0] == "HPERSIST").unwrap();
+    assert_eq!(cmd, ["HPERSIST", key.as_str(), "FIELDS", "1", "fieldx"]);
+    assert_eq!(p.shared.lock().unwrap().field_ttl[&(key.clone(), "fieldx".to_string())], -1);
+    side(&mut conn, &["DEL", &key]);
+}
+
+/// On a server without per-field expiration the app says so instead of failing oddly. Only
+/// meaningful when the test server is such a server; newer ones are skipped.
+#[test]
+fn x_hash_field_expiration_on_an_old_server() {
+    let Some(mut conn) = side_client() else { return };
+    let probe: Result<medis_core::redis::Value, _> = medis_core::redis::cmd("HPTTL").arg("smoke:none").arg("FIELDS").arg(1).arg("f").query(&mut conn);
+    if probe.is_ok() {
+        eprintln!("the test server supports HPTTL; skipping");
+        return;
+    }
+    let key = format!("smoke:hfe-old:{}", uuid::Uuid::new_v4().simple());
+    side(&mut conn, &["HSET", &key, "fieldx", "1"]);
+    let Some(mut h) = connected() else { return };
+    select_key(&mut h, &key);
+    expect(&mut h, "fieldx");
+    open_field_expiration(&mut h, "fieldx");
+    expect(&mut h, "This server cannot expire single hash fields");
+    side(&mut conn, &["DEL", &key]);
 }
