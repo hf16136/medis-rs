@@ -103,7 +103,10 @@ pub fn show(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
         View::Deleted => {
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 ui.add_space((ui.available_height() / 2.0 - 60.0).max(0.0));
-                ui.label(RichText::new("🗑").size(62.0).color(cx.pal.text_faint));
+                // Painted by hand: egui's bundled fonts have no emoji, so a trash-can character
+                // showed as an empty box everywhere except macOS.
+                let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(64.0, 70.0), egui::Sense::hover());
+                crate::ui::widgets::paint_trash(ui.painter(), rect, cx.pal.text_faint);
                 ui.label(RichText::new("The key has been deleted").size(22.0).color(cx.pal.text_faint));
             });
         }

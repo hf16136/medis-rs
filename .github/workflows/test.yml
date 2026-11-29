@@ -1,0 +1,74 @@
+name: Test
+
+# Runs the whole test suite against real servers, including ones new enough for JSON documents
+# and hash field expiration. Runs on pushes to work branches and by hand ("Run workflow").
+on:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Redis 8 ships JSON and hash field expiration.
+          - name: redis-8
+            image: redis:8
+            require_new: "1"
+          # Valkey 9 has hash field expiration; the bundle adds the JSON module.
+          - name: valkey-9
+            image: valkey/valkey-bundle:9
+            require_new: "1"
+          # An older server, to keep the fallbacks honest.
+          - name: redis-7.2
+            image: redis:7.2
+            require_new: ""
+    services:
+      server:
+        image: ${{ matrix.image }}
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+
+      - name: Install build dependencies and redis-cli
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev redis-tools
+
+      - name: Server version
+        run: redis-cli INFO server | grep -i -E "redis_version|valkey_version|server_name" || true
+
+      - name: Seed sample keys
+        run: ./scripts/seed-test-data.sh 6379
+
+      - name: Test
+        env:
+          MEDIS_TEST_REDIS: redis://127.0.0.1:6379
+        run: |
+          if [ -n "${{ matrix.require_new }}" ]; then export MEDIS_REQUIRE_NEW_SERVER=1; fi
+          cargo test --workspace --locked

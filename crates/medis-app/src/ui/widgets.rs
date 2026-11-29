@@ -254,3 +254,24 @@ pub fn paint_chevron(p: &egui::Painter, center: Pos2, open: bool, col: Color32) 
     };
     p.add(epaint::PathShape::convex_polygon(pts, col, Stroke::NONE));
 }
+
+/// A large outline trash can filling `rect`.
+pub fn paint_trash(p: &egui::Painter, rect: Rect, col: Color32) {
+    let s = Stroke::new(3.0, col);
+    let (l, r, t, b) = (rect.left() + 10.0, rect.right() - 10.0, rect.top() + 16.0, rect.bottom() - 4.0);
+    let cx = rect.center().x;
+    // Lid and handle.
+    p.line_segment([Pos2::new(l - 6.0, t), Pos2::new(r + 6.0, t)], s);
+    p.add(epaint::PathShape::line(
+        vec![Pos2::new(cx - 9.0, t), Pos2::new(cx - 9.0, t - 9.0), Pos2::new(cx + 9.0, t - 9.0), Pos2::new(cx + 9.0, t)],
+        s,
+    ));
+    // Body, slightly narrower at the bottom.
+    p.add(epaint::PathShape::line(
+        vec![Pos2::new(l, t), Pos2::new(l + 4.0, b), Pos2::new(r - 4.0, b), Pos2::new(r, t)],
+        s,
+    ));
+    for dx in [-9.0, 0.0, 9.0] {
+        p.line_segment([Pos2::new(cx + dx, t + 11.0), Pos2::new(cx + dx, b - 9.0)], Stroke::new(2.5, col));
+    }
+}

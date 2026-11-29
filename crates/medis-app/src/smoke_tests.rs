@@ -282,7 +282,7 @@ fn theme_toggle_flips_light_and_dark() {
     expect(&mut h, "Switch to dark theme");
 
     // Optional: render both states for a human to look at.
-    if let Ok(dir) = std::env::var("MEDIS_SHOTS_DIR") {
+    if let Some(dir) = shots_dir() {
         let mut h = make_harness_sized(egui::Vec2::new(900.0, 560.0), true);
         for (name, pref) in [("theme-light", egui::ThemePreference::Light), ("theme-dark", egui::ThemePreference::Dark)] {
             h.ctx.set_theme(pref);
@@ -342,6 +342,14 @@ fn theme_choice_carries_over_to_new_windows() {
 
 // ---- v0.2 features -----------------------------------------------------------------------------
 
+/// Runs a few frames. Unlike `Harness::run` this never fails because the app keeps repainting
+/// (a scan in progress, a spinner), which depends on timing.
+fn settle(h: &mut Harness<'_, MedisApp>) {
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
 /// A blocking client on the test server, for seeding keys a test owns.
 fn side_client() -> Option<medis_core::redis::Connection> {
     let (host, port) = redis_addr()?;
@@ -358,15 +366,20 @@ fn side(conn: &mut medis_core::redis::Connection, parts: &[&str]) {
 
 /// Saves a screenshot when `MEDIS_SHOTS_DIR` is set (the harness must have been built to render).
 fn shot(h: &mut Harness<'_, MedisApp>, name: &str) {
-    if let Ok(dir) = std::env::var("MEDIS_SHOTS_DIR") {
+    if let Some(dir) = shots_dir() {
         std::fs::create_dir_all(&dir).unwrap();
-        h.run();
+        settle(h);
         h.render().expect("render failed").save(std::path::Path::new(&dir).join(format!("{name}.png"))).unwrap();
     }
 }
 
+/// Where to save screenshots: `MEDIS_SHOTS_DIR`, when set and not empty.
+fn shots_dir() -> Option<String> {
+    std::env::var("MEDIS_SHOTS_DIR").ok().filter(|d| !d.is_empty())
+}
+
 fn rendering() -> bool {
-    std::env::var("MEDIS_SHOTS_DIR").is_ok()
+    shots_dir().is_some()
 }
 
 #[test]
@@ -374,19 +387,19 @@ fn k_tree_view_groups_keys() {
     let Some(mut h) = connected_sized(egui::Vec2::new(1100.0, 700.0), rendering()) else { return };
     filter_to(&mut h, "bulk:key:*", "bulk:key:1");
     h.get_by_label("Show keys as a tree").click();
-    h.run();
+    settle(&mut h);
     // Thirty keys collapse into one folder; the keys are hidden until it is opened.
     expect(&mut h, "Folder bulk:");
     expect_gone(&mut h, "bulk:key:1");
     h.get_by_label("Folder bulk:").click();
-    h.run();
+    settle(&mut h);
     h.get_by_label("Folder bulk:key:").click();
-    h.run();
+    settle(&mut h);
     expect(&mut h, "bulk:key:1");
     shot(&mut h, "tree-view");
     // Back to the flat list (the choice is saved in the settings; restore it for other tests).
     h.get_by_label("Show keys as a flat list").click();
-    h.run();
+    settle(&mut h);
     expect(&mut h, "Show keys as a tree");
     expect_gone(&mut h, "Folder bulk:");
 }
@@ -457,7 +470,7 @@ fn o_pubsub_tab_receives_messages() {
     let Some(mut conn) = side_client() else { return };
     let Some(mut h) = connected_sized(egui::Vec2::new(1100.0, 700.0), rendering()) else { return };
     open_tab(&mut h, "Pub/Sub");
-    h.run();
+    settle(&mut h);
     expect(&mut h, "Not listening.");
     h.get_by_label("Subscribe").click();
     expect(&mut h, "Listening. 0 messages");
@@ -474,10 +487,10 @@ fn p_analysis_tab() {
     let Some(mut h) = connected_sized(egui::Vec2::new(1100.0, 700.0), rendering()) else { return };
     filter_to(&mut h, "bulk:key:*", "bulk:key:1");
     open_tab(&mut h, "Analysis");
-    h.run();
+    settle(&mut h);
     expect(&mut h, "Slow Log");
     h.get_by_label("Memory").click();
-    h.run();
+    settle(&mut h);
     let button = h
         .query_all_by_role(Role::Button)
         .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Analyze ")))
@@ -493,13 +506,13 @@ fn p_analysis_tab() {
 fn q_read_only_connection() {
     let Some((host, port)) = redis_addr() else { return };
     let mut h = make_harness();
-    h.run();
+    settle(&mut h);
     h.get_by_label("Refuse commands that change data").click();
     connect(&mut h, &host, &port);
     expect(&mut h, "Keys: ");
     expect(&mut h, "READ-ONLY");
     open_tab(&mut h, "Terminal");
-    h.run();
+    settle(&mut h);
     type_focused(&mut h, "SET smoke:readonly 1");
     press(&mut h, egui::Key::Enter);
     expect(&mut h, "This connection is read-only");
@@ -511,12 +524,12 @@ fn q_read_only_connection() {
 #[test]
 fn r_connect_form_has_new_options() {
     let mut h = make_harness_sized(egui::Vec2::new(900.0, 760.0), rendering());
-    h.run();
+    settle(&mut h);
     h.get_by_label("The host above is a Sentinel").click();
-    h.run();
+    settle(&mut h);
     expect(&mut h, "Master Name:");
     h.get_by_label("Color red").click();
-    h.run();
+    settle(&mut h);
     shot(&mut h, "connect-form");
 }
 
@@ -729,7 +742,7 @@ fn u_export_and_import_connections() {
         .with_size(egui::Vec2::new(900.0, 600.0))
         .with_accessibility_check(false)
         .build_eframe(move |cc| MedisApp::with_storage(&cc.egui_ctx, rt, app_storage));
-    h.run();
+    settle(&mut h);
     expect(&mut h, "Favorite prod-cache");
 
     let file = std::env::temp_dir().join(format!("medis-conns-{}.json", uuid::Uuid::new_v4().simple()));
@@ -1048,4 +1061,133 @@ fn x_hash_field_expiration_on_an_old_server() {
     open_field_expiration(&mut h, "fieldx");
     expect(&mut h, "This server cannot expire single hash fields");
     side(&mut conn, &["DEL", &key]);
+}
+
+// ---- the same two features against a real server that has them ---------------------------------
+//
+// These run only when the test server supports the commands (Redis 8 / a JSON module; Redis 7.4+
+// or Valkey 9+ for hash field expiration). CI runs them against such servers; set
+// `MEDIS_REQUIRE_NEW_SERVER=1` to fail instead of skip when the server lacks them.
+
+fn skip_or_fail(what: &str) {
+    assert!(std::env::var("MEDIS_REQUIRE_NEW_SERVER").is_err(), "the test server does not support {what}");
+    eprintln!("the test server does not support {what}; skipping");
+}
+
+#[test]
+fn y_redisjson_on_a_real_server() {
+    let Some(mut conn) = side_client() else { return };
+    let key = format!("smoke:realjson:{}", uuid::Uuid::new_v4().simple());
+    let made: Result<String, _> =
+        medis_core::redis::cmd("JSON.SET").arg(&key).arg("$").arg(r#"{"name":"medis","tags":["a","b"]}"#).query(&mut conn);
+    if made.is_err() {
+        skip_or_fail("JSON documents");
+        return;
+    }
+    let Some(mut h) = connected() else { return };
+    select_key(&mut h, &key);
+    assert!(wait_for(&mut h, "json document", |h| editor_text(h).contains("\"name\": \"medis\"")), "document not shown: {}", editor_text(&h));
+
+    {
+        let editor = h.query_all_by_role(Role::MultilineTextInput).next().expect("editor");
+        editor.focus();
+    }
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    type_focused(&mut h, r#"{"saved": true, "n": [1, 2]}"#);
+    h.get_by_label("Save Changes").click();
+    let start = Instant::now();
+    loop {
+        h.step();
+        let doc: String = medis_core::redis::cmd("JSON.GET").arg(&key).query(&mut conn).unwrap();
+        if doc == r#"{"saved":true,"n":[1,2]}"# {
+            break;
+        }
+        assert!(start.elapsed() < TIMEOUT, "the document on the server is still {doc}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    side(&mut conn, &["DEL", &key]);
+}
+
+#[test]
+fn z_hash_field_expiration_on_a_real_server() {
+    let Some(mut conn) = side_client() else { return };
+    let key = format!("smoke:realhfe:{}", uuid::Uuid::new_v4().simple());
+    side(&mut conn, &["HSET", &key, "fieldx", "1", "fieldy", "2"]);
+    let pttl = |conn: &mut medis_core::redis::Connection, field: &str| -> Result<Vec<i64>, medis_core::redis::RedisError> {
+        medis_core::redis::cmd("HPTTL").arg(&key).arg("FIELDS").arg(1).arg(field).query(conn)
+    };
+    if pttl(&mut conn, "fieldx").is_err() {
+        side(&mut conn, &["DEL", &key]);
+        skip_or_fail("hash field expiration");
+        return;
+    }
+    let Some(mut h) = connected() else { return };
+    select_key(&mut h, &key);
+    expect(&mut h, "fieldx");
+
+    open_field_expiration(&mut h, "fieldx");
+    expect(&mut h, "Expiration of the field \"fieldx\"");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    type_focused(&mut h, "600000");
+    h.get_by_label("Set Expiration").click();
+    let start = Instant::now();
+    loop {
+        h.step();
+        let ms = pttl(&mut conn, "fieldx").unwrap()[0];
+        if ms > 500_000 && ms <= 600_000 {
+            break;
+        }
+        assert!(start.elapsed() < TIMEOUT, "the field's PTTL on the server is {ms}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // The other field is untouched.
+    assert_eq!(pttl(&mut conn, "fieldy").unwrap(), [-1]);
+
+    // The dialog reads the remaining time back from the server; a negative number removes it.
+    open_field_expiration(&mut h, "fieldx");
+    expect(&mut h, "Expiration of the field \"fieldx\"");
+    assert!(
+        wait_for(&mut h, "current ttl in dialog", |h| {
+            h.query_all_by_role(Role::TextInput)
+                .any(|n| n.accesskit_node().value().and_then(|v| v.parse::<i64>().ok()).is_some_and(|v| v > 500_000 && v <= 600_000))
+        }),
+        "the dialog did not show the current expiration"
+    );
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    type_focused(&mut h, "-1");
+    h.get_by_label("Set Expiration").click();
+    let start = Instant::now();
+    loop {
+        h.step();
+        if pttl(&mut conn, "fieldx").unwrap() == [-1] {
+            break;
+        }
+        assert!(start.elapsed() < TIMEOUT, "the expiration was not removed");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    side(&mut conn, &["DEL", &key]);
+}
+
+/// A key deleted behind the app's back shows the "deleted" page when it is selected. (The test
+/// harness panics on characters the fonts cannot draw, so this also guards the icon there.)
+#[test]
+fn zz_deleted_key_page() {
+    let Some(mut conn) = side_client() else { return };
+    let prefix = format!("smoke:vanish:{}:", uuid::Uuid::new_v4().simple());
+    let (a, b) = (format!("{prefix}a"), format!("{prefix}b"));
+    side(&mut conn, &["SET", &a, "x"]);
+    side(&mut conn, &["SET", &b, "x"]);
+    let Some(mut h) = connected_sized(egui::Vec2::new(1100.0, 700.0), rendering()) else { return };
+    filter_to(&mut h, &format!("{prefix}*"), &a);
+    expect(&mut h, &b);
+    side(&mut conn, &["DEL", &a, &b]);
+    // One of the two is already selected; selecting the other one finds it gone.
+    click_with(&mut h, &a, egui::Modifiers::NONE);
+    click_with(&mut h, &b, egui::Modifiers::NONE);
+    expect(&mut h, "The key has been deleted");
+    shot(&mut h, "deleted-key");
 }

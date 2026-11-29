@@ -445,7 +445,7 @@ fn form(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx, pal: &Palette) {
                     );
                     enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 }
-                let (glyph, tip) = if has_key { ("×", "Remove the key") } else { ("🔑", "Choose a private key file") };
+                let (glyph, tip) = if has_key { ("×", "Remove the key") } else { ("Key...", "Choose a private key file") };
                 if ui.button(glyph).on_hover_text(tip).clicked() {
                     if has_key {
                         form.ssh_key = None;
