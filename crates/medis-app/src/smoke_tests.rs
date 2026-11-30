@@ -104,7 +104,7 @@ pub(crate) fn set_text_input(h: &mut Harness<'_, MedisApp>, n: usize, text: &str
 }
 
 pub(crate) fn connect(h: &mut Harness<'_, MedisApp>, host: &str, port: &str) {
-    h.run();
+    settle(h);
     set_text_input(h, 0, host);
     set_text_input(h, 1, port);
     h.get_by_label("Connect").click();
@@ -186,7 +186,7 @@ fn b_select_keys_of_each_type() {
 fn c_terminal() {
     let Some(mut h) = connected() else { return };
     open_tab(&mut h, "Terminal");
-    h.run();
+    settle(&mut h);
     // The terminal input takes the focus when the tab opens.
     type_focused(&mut h, "PING");
     press(&mut h, egui::Key::Enter);
@@ -269,15 +269,15 @@ fn h_zset_view() {
 #[test]
 fn theme_toggle_flips_light_and_dark() {
     let mut h = make_harness();
-    h.run();
+    settle(&mut h);
     h.ctx.set_theme(egui::ThemePreference::Light);
-    h.run();
+    settle(&mut h);
     h.get_by_label("Switch to dark theme").click();
-    h.run();
+    settle(&mut h);
     assert_eq!(h.ctx.theme(), egui::Theme::Dark);
     expect(&mut h, "Switch to light theme");
     h.get_by_label("Switch to light theme").click();
-    h.run();
+    settle(&mut h);
     assert_eq!(h.ctx.theme(), egui::Theme::Light);
     expect(&mut h, "Switch to dark theme");
 
@@ -286,16 +286,16 @@ fn theme_toggle_flips_light_and_dark() {
         let mut h = make_harness_sized(egui::Vec2::new(900.0, 560.0), true);
         for (name, pref) in [("theme-light", egui::ThemePreference::Light), ("theme-dark", egui::ThemePreference::Dark)] {
             h.ctx.set_theme(pref);
-            h.run();
+            settle(&mut h);
             std::fs::create_dir_all(&dir).unwrap();
             h.render().expect("render failed").save(std::path::Path::new(&dir).join(format!("{name}.png"))).unwrap();
         }
         // The connected screen has its own switch, in the main tab bar.
         if let Some(mut h) = connected_sized(egui::Vec2::new(1000.0, 560.0), true) {
             h.ctx.set_theme(egui::ThemePreference::Light);
-            h.run();
+            settle(&mut h);
             h.get_by_label("Switch to dark theme").click();
-            h.run();
+            settle(&mut h);
             assert_eq!(h.ctx.theme(), egui::Theme::Dark);
             h.render().expect("render failed").save(std::path::Path::new(&dir).join("theme-connected-dark.png")).unwrap();
         }
@@ -316,21 +316,21 @@ fn theme_choice_carries_over_to_new_windows() {
     };
 
     let mut first = open(dir.clone());
-    first.run();
+    settle(&mut first);
     first.ctx.set_theme(egui::ThemePreference::Light);
-    first.run();
+    settle(&mut first);
     first.get_by_label("Switch to dark theme").click();
-    first.run();
+    settle(&mut first);
     assert_eq!(first.ctx.theme(), egui::Theme::Dark);
 
     // A new window is a new process on the same storage: it starts dark.
     let mut second = open(dir.clone());
-    second.run();
+    settle(&mut second);
     assert_eq!(second.ctx.options(|o| o.theme_preference), egui::ThemePreference::Dark);
 
     // Switching back in the new window reaches the first one too.
     second.get_by_label("Switch to light theme").click();
-    second.run();
+    settle(&mut second);
     // Other windows are checked about once a second (of egui time, which the harness advances
     // per frame).
     for _ in 0..90 {
