@@ -69,6 +69,11 @@ jobs:
       - name: Test
         env:
           MEDIS_TEST_REDIS: redis://127.0.0.1:6379
+          MEDIS_SKIP_LOG: ${{ runner.temp }}/skipped.txt
         run: |
           if [ -n "${{ matrix.require_new }}" ]; then export MEDIS_REQUIRE_NEW_SERVER=1; fi
           cargo test --workspace --locked
+
+      - name: Tests skipped because this server lacks the feature
+        if: always()
+        run: cat "${{ runner.temp }}/skipped.txt" 2>/dev/null || echo "none"

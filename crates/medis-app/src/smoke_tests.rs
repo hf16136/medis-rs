@@ -1215,6 +1215,13 @@ fn available(probe: Result<medis_core::redis::Value, medis_core::redis::RedisErr
         Err(e) => {
             assert!(!(required && std::env::var("MEDIS_REQUIRE_NEW_SERVER").is_ok()), "the test server does not support {what}: {e}");
             eprintln!("SKIPPED: the test server does not support {what} ({e})");
+            // CI prints this file after the run, since output of passing tests is hidden.
+            if let Ok(path) = std::env::var("MEDIS_SKIP_LOG") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = writeln!(f, "skipped: {what} ({e})");
+                }
+            }
             false
         }
     }
@@ -1263,12 +1270,12 @@ fn za_search_tab() {
     // A tag query: only the one document from saigon.
     type_into(&mut h, "Search query", "@city:{saigon}");
     expect(&mut h, "1 results");
-    expect(&mut h, &format!("{prefix}2"));
-    expect_gone(&mut h, &format!("{prefix}1"));
     expect(&mut h, "saigon");
+    // (The document keys are also in the key list on the left, so look at the city cells.)
+    expect_gone(&mut h, "hanoi");
     type_into(&mut h, "Search query", "@city:{hanoi}");
     expect(&mut h, "2 results");
-    expect(&mut h, &format!("{prefix}3"));
+    expect_gone(&mut h, "saigon");
     shot(&mut h, "search-tab");
     // A broken query shows the server's error instead of results.
     type_into(&mut h, "Search query", "@city:{");
@@ -1316,7 +1323,7 @@ fn zc_time_series_view() {
     // Add one through the dialog ("*" = now).
     h.get_by_label("Add Sample...").click();
     expect(&mut h, "Use * as the timestamp for \"now\".");
-    h.get_by_label("Add Sample").click();
+    h.get_by_role_and_label(Role::Button, "Add Sample").click();
     expect(&mut h, "4 samples");
 
     // A long series is charted as averages instead of being fetched whole.
