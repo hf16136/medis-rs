@@ -13,7 +13,7 @@ use crate::ui::favorites::Favorites;
 use crate::ui::modal::{Done, Modals};
 use crate::ui::theme::{self, Palette};
 use crate::ui::widgets::{self, TabIcon};
-use crate::ui::{analysis, config, connect, content, footer, keys, patterns, pubsub, terminal};
+use crate::ui::{analysis, config, connect, content, footer, keys, patterns, pubsub, search, terminal};
 
 /// Everything a menu item or shortcut can ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -552,6 +552,7 @@ fn show_connected(ui: &mut Ui, inst: &mut Instance, cx: &mut Cx) {
         MainTab::Content => content::show(ui, inst, cx),
         MainTab::Terminal => terminal::show(ui, inst, cx),
         MainTab::PubSub => pubsub::show(ui, inst, cx),
+        MainTab::Search => search::show(ui, inst, cx),
         MainTab::Analysis => analysis::show(ui, inst, cx),
         MainTab::Config => config::show(ui, inst, cx),
     });
@@ -587,6 +588,7 @@ fn main_tab_bar(ui: &mut Ui, inst: &mut Instance, pal: &Palette) {
         let tabs = [
             (MainTab::Config, "Config", TabIcon::Cog),
             (MainTab::Analysis, "Analysis", TabIcon::Chart),
+            (MainTab::Search, "Search", TabIcon::Magnifier),
             (MainTab::PubSub, "Pub/Sub", TabIcon::Signal),
             (MainTab::Terminal, "Terminal", TabIcon::Window),
             (MainTab::Content, "Content", TabIcon::Book),

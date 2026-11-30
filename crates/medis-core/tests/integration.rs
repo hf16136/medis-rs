@@ -682,3 +682,77 @@ async fn connects_through_sentinel() {
     cfg.sentinel.master_name = String::new();
     assert!(connect(&cfg).await.unwrap_err().contains("master name"));
 }
+
+#[tokio::test]
+async fn bulk_operations_cross_batch_boundaries() {
+    let (_c, mut conn) = redis_or_skip!();
+    let p = prefix("batch");
+    // More than two batches of 500, with holes, so chunking and ordering are exercised.
+    let keys: Vec<String> = (0..1203).map(|i| format!("{p}k{i:04}")).collect();
+    let mut pipe = redis::pipe();
+    for (i, k) in keys.iter().enumerate() {
+        if i % 100 != 7 {
+            pipe.cmd("SET").arg(k).arg(format!("value-{i}"));
+        }
+    }
+    let _: redis::Value = pipe.query_async(&mut conn).await.unwrap();
+
+    let sizes = ops::memory_usage(&mut conn, &keys).await.unwrap();
+    assert_eq!(sizes.len(), keys.len());
+    for (i, s) in sizes.iter().enumerate() {
+        assert_eq!(s.is_some(), i % 100 != 7, "key {i}");
+    }
+    let dumped = ops::dump_keys(&mut conn, &keys).await.unwrap();
+    assert_eq!(dumped.len(), 1203 - 12);
+    assert_eq!(dumped[7].key, keys[8], "missing keys are skipped without shifting the rest");
+    assert_eq!(ops::delete_many(&mut conn, &keys).await.unwrap(), 1203 - 12);
+    assert!(ops::memory_usage(&mut conn, &keys[..600]).await.unwrap().iter().all(Option::is_none));
+    let (ok, failed) = ops::restore_keys(&mut conn, &dumped, false).await.unwrap();
+    assert_eq!((ok, failed.len()), (1191, 0));
+    assert_eq!(ops::string_get(&mut conn, &keys[1202]).await.unwrap().unwrap(), b"value-1202");
+    cleanup(&mut conn, &p).await;
+}
+
+/// Prints timings of the bulk operations (not a pass/fail test):
+/// `MEDIS_TEST_REDIS=... cargo test --release -p medis-core --test integration perf_ -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore]
+async fn perf_bulk_operations() {
+    let (_c, mut conn) = redis_or_skip!();
+    let p = prefix("perf");
+    let keys: Vec<String> = (0..20_000).map(|i| format!("{p}k{i}")).collect();
+    let fill = |keys: &[String]| {
+        let mut pipe = redis::pipe();
+        for k in keys {
+            pipe.cmd("SET").arg(k).arg("some value of ordinary size");
+        }
+        pipe
+    };
+    let _: redis::Value = fill(&keys).query_async(&mut conn).await.unwrap();
+
+    let t = std::time::Instant::now();
+    for k in &keys {
+        let _: Option<u64> = redis::cmd("MEMORY").arg("USAGE").arg(k).query_async(&mut conn).await.unwrap();
+    }
+    eprintln!("MEMORY USAGE x20000, one by one   {:>8.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    let t = std::time::Instant::now();
+    ops::memory_usage(&mut conn, &keys).await.unwrap();
+    eprintln!("MEMORY USAGE x20000, batched      {:>8.1} ms", t.elapsed().as_secs_f64() * 1e3);
+
+    let t = std::time::Instant::now();
+    for k in &keys {
+        let _: u64 = redis::cmd("UNLINK").arg(k).query_async(&mut conn).await.unwrap();
+    }
+    eprintln!("delete x20000, one by one         {:>8.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    let _: redis::Value = fill(&keys).query_async(&mut conn).await.unwrap();
+    let t = std::time::Instant::now();
+    ops::delete_many(&mut conn, &keys).await.unwrap();
+    eprintln!("delete x20000, batched            {:>8.1} ms", t.elapsed().as_secs_f64() * 1e3);
+
+    let _: redis::Value = fill(&keys[..5000]).query_async(&mut conn).await.unwrap();
+    let t = std::time::Instant::now();
+    let dumped = ops::dump_keys(&mut conn, &keys[..5000]).await.unwrap();
+    eprintln!("export (DUMP) x5000, batched      {:>8.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    assert_eq!(dumped.len(), 5000);
+    cleanup(&mut conn, &p).await;
+}

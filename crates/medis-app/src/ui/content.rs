@@ -23,12 +23,16 @@ mod hash;
 mod json;
 #[path = "content/list.rs"]
 mod list;
+#[path = "content/prob.rs"]
+mod prob;
 #[path = "content/set.rs"]
 mod set;
 #[path = "content/stream.rs"]
 mod stream;
 #[path = "content/string.rs"]
 mod string;
+#[path = "content/timeseries.rs"]
+mod timeseries;
 #[path = "content/zset.rs"]
 mod zset;
 
@@ -53,6 +57,8 @@ pub enum View {
     Unsupported(String),
     Stream(stream::State),
     Json(json::State),
+    TimeSeries(timeseries::State),
+    Prob(prob::State),
     String(string::State),
     Hash(hash::State),
     List(list::State),
@@ -122,6 +128,8 @@ pub fn show(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
         View::ZSet(s) => zset::show(s, ui, inst, cx),
         View::Stream(s) => stream::show(s, ui, inst, cx),
         View::Json(s) => json::show(s, ui, inst, cx),
+        View::TimeSeries(s) => timeseries::show(s, ui, inst, cx),
+        View::Prob(s) => prob::show(s, ui, inst, cx),
     }
     // A sub-view may have reset the view (e.g. via `reload`); keep it only if nothing replaced it.
     if matches!(inst.content.view, View::Empty) {
@@ -146,6 +154,10 @@ pub fn handle_evt(inst: &mut Instance, cx: &mut Cx, evt: &Evt) {
                         "zset" => View::ZSet(zset::State::new(key, len)),
                         "stream" => View::Stream(stream::State::new(key, len)),
                         "ReJSON-RL" => View::Json(json::State::new(key, len)),
+                        "TSDB-TYPE" => View::TimeSeries(timeseries::State::new(key, len)),
+                        other if prob::Kind::from_type(other).is_some() => {
+                            View::Prob(prob::State::new(key, prob::Kind::from_type(other).unwrap_or(prob::Kind::Bloom)))
+                        }
                         "none" => View::Deleted,
                         other => View::Unsupported(other.to_string()),
                     }
@@ -165,6 +177,8 @@ pub fn handle_evt(inst: &mut Instance, cx: &mut Cx, evt: &Evt) {
                 View::ZSet(s) => zset::start(s, inst, cx),
                 View::Stream(s) => stream::start(s, inst, cx),
                 View::Json(s) => json::start(s, inst, cx),
+                View::TimeSeries(s) => timeseries::start(s, inst, cx),
+                View::Prob(s) => prob::start(s, inst, cx),
                 _ => {}
             }
             inst.content.view = view;
@@ -184,6 +198,8 @@ fn dispatch_reply(inst: &mut Instance, cx: &mut Cx, id: ReqId, result: &Result<R
         View::ZSet(s) => zset::on_reply(s, inst, cx, id, result),
         View::Stream(s) => stream::on_reply(s, inst, cx, id, result),
         View::Json(s) => json::on_reply(s, inst, cx, id, result),
+        View::TimeSeries(s) => timeseries::on_reply(s, inst, cx, id, result),
+        View::Prob(s) => prob::on_reply(s, inst, cx, id, result),
         _ => {}
     }
     if matches!(inst.content.view, View::Empty) {

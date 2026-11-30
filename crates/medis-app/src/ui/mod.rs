@@ -14,6 +14,8 @@ pub mod keys;
 pub mod modal;
 pub mod patterns;
 pub mod pubsub;
+pub mod resp;
+pub mod search;
 pub mod terminal;
 pub mod theme;
 pub mod widgets;

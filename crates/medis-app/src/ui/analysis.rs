@@ -18,6 +18,8 @@ use crate::ui::theme::primary_button;
 /// Most keys measured in one run.
 pub const MEMORY_LIMIT: usize = 20_000;
 const TOP_KEYS: usize = 25;
+/// Prefix groups drawn (the list is sorted by size).
+const MAX_GROUPS_SHOWN: usize = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Page {
@@ -108,6 +110,8 @@ pub fn parse_slowlog(v: &Value) -> Vec<SlowEntry> {
 /// Sums sizes per top-level prefix (text before the first `:`, shown as `prefix:*`; keys without
 /// one are grouped as `(no prefix)`), largest first, and lists the biggest keys.
 pub fn summarize(keys: &[String], sizes: &[Option<u64>]) -> Memory {
+    // Prefix -> index into `groups`, so 20,000 keys over thousands of prefixes stay linear.
+    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
     let mut top: Vec<(String, u64)> = Vec::new();
     let mut total = 0;
@@ -116,17 +120,13 @@ pub fn summarize(keys: &[String], sizes: &[Option<u64>]) -> Memory {
         let Some(size) = *size else { continue };
         measured += 1;
         total += size;
-        let prefix = match key.split_once(':') {
-            Some((p, _)) => format!("{p}:*"),
-            None => "(no prefix)".to_string(),
-        };
-        match groups.iter_mut().find(|g| g.prefix == prefix) {
-            Some(g) => {
-                g.bytes += size;
-                g.keys += 1;
-            }
-            None => groups.push(Group { prefix, bytes: size, keys: 1 }),
-        }
+        let prefix = key.split_once(':').map(|(p, _)| p);
+        let slot = *index.entry(prefix.unwrap_or("\u{0}")).or_insert_with(|| {
+            groups.push(Group { prefix: prefix.map(|p| format!("{p}:*")).unwrap_or_else(|| "(no prefix)".to_string()), bytes: 0, keys: 0 });
+            groups.len() - 1
+        });
+        groups[slot].bytes += size;
+        groups[slot].keys += 1;
         top.push((key.clone(), size));
     }
     groups.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.prefix.cmp(&b.prefix)));
@@ -265,7 +265,7 @@ fn slow_page(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
 }
 
 fn memory_page(ui: &mut egui::Ui, inst: &mut Instance, pal: &crate::ui::theme::Palette) {
-    let loaded = keys::loaded_keys(inst).len();
+    let loaded = keys::loaded_count(inst);
     let busy = inst.analysis.mem_req.is_some();
     let mut run = false;
     ui.horizontal(|ui| {
@@ -295,7 +295,8 @@ fn memory_page(ui: &mut egui::Ui, inst: &mut Instance, pal: &crate::ui::theme::P
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.label(RichText::new("BY PREFIX").size(11.0).color(pal.text_dim));
         ui.add_space(2.0);
-        for g in &mem.groups {
+        // Drawing is per frame: show the biggest groups only.
+        for g in mem.groups.iter().take(MAX_GROUPS_SHOWN) {
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(Vec2::new(220.0, 18.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.add(egui::Label::new(RichText::new(&g.prefix).monospace().size(12.0)).truncate());
@@ -308,6 +309,9 @@ fn memory_page(ui: &mut egui::Ui, inst: &mut Instance, pal: &crate::ui::theme::P
                 ui.label(RichText::new(human_bytes(g.bytes)).size(12.0));
                 ui.label(RichText::new(format!("{} keys", g.keys)).size(12.0).color(pal.text_dim));
             });
+        }
+        if mem.groups.len() > MAX_GROUPS_SHOWN {
+            ui.label(RichText::new(format!("and {} smaller prefixes", mem.groups.len() - MAX_GROUPS_SHOWN)).size(12.0).color(pal.text_dim));
         }
         ui.add_space(12.0);
         ui.label(RichText::new("BIGGEST KEYS").size(11.0).color(pal.text_dim));

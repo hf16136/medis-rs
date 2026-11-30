@@ -1191,3 +1191,207 @@ fn zz_deleted_key_page() {
     expect(&mut h, "The key has been deleted");
     shot(&mut h, "deleted-key");
 }
+
+// ---- search, time series and probabilistic types (real servers that have them) ---------------
+
+fn is_valkey(conn: &mut medis_core::redis::Connection) -> bool {
+    let info: String = medis_core::redis::cmd("INFO").arg("server").query(conn).unwrap_or_default();
+    info.contains("valkey_version") || info.contains("server_name:valkey")
+}
+
+fn try_cmd(conn: &mut medis_core::redis::Connection, parts: &[&str]) -> Result<medis_core::redis::Value, medis_core::redis::RedisError> {
+    let mut cmd = medis_core::redis::cmd(parts[0]);
+    for p in &parts[1..] {
+        cmd.arg(*p);
+    }
+    cmd.query(conn)
+}
+
+/// Skips (returns `false`) when the server lacks a feature; fails instead when CI says this
+/// server must have it (`required`).
+fn available(probe: Result<medis_core::redis::Value, medis_core::redis::RedisError>, what: &str, required: bool) -> bool {
+    match probe {
+        Ok(_) => true,
+        Err(e) => {
+            assert!(!(required && std::env::var("MEDIS_REQUIRE_NEW_SERVER").is_ok()), "the test server does not support {what}: {e}");
+            eprintln!("SKIPPED: the test server does not support {what} ({e})");
+            false
+        }
+    }
+}
+
+fn type_into(h: &mut Harness<'_, MedisApp>, label: &str, text: &str) {
+    h.get_by_label(label).focus();
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    type_focused(h, text);
+    press(h, egui::Key::Enter);
+}
+
+#[test]
+fn za_search_tab() {
+    let Some(mut conn) = side_client() else { return };
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let (index, prefix) = (format!("smokeidx{id}"), format!("smoke:doc:{id}:"));
+    let valkey = is_valkey(&mut conn);
+    let made = try_cmd(&mut conn, &["FT.CREATE", &index, "ON", "HASH", "PREFIX", "1", &prefix, "SCHEMA", "city", "TAG", "price", "NUMERIC"]);
+    // Redis 8 must have it; on Valkey it depends on the valkey-search version.
+    if !available(made, "search indexes on hashes with TAG and NUMERIC fields", !valkey) {
+        return;
+    }
+    for (n, city, price) in [("1", "hanoi", "10"), ("2", "saigon", "20"), ("3", "hanoi", "30")] {
+        side(&mut conn, &["HSET", &format!("{prefix}{n}"), "city", city, "price", price]);
+    }
+    let start = Instant::now();
+    loop {
+        let found = try_cmd(&mut conn, &["FT.SEARCH", &index, "@city:{hanoi}", "LIMIT", "0", "0"]);
+        if matches!(&found, Ok(medis_core::redis::Value::Array(a)) if matches!(a.first(), Some(medis_core::redis::Value::Int(2)))) {
+            break;
+        }
+        assert!(start.elapsed() < TIMEOUT, "the index never caught up: {found:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let Some(mut h) = connected_sized(egui::Vec2::new(1200.0, 700.0), rendering()) else { return };
+    open_tab(&mut h, "Search");
+    expect(&mut h, &index);
+    h.get_by_label(&index).click();
+    // The fields of the index, with their types.
+    expect(&mut h, "city: TAG");
+    expect(&mut h, "price: NUMERIC");
+    // A tag query: only the one document from saigon.
+    type_into(&mut h, "Search query", "@city:{saigon}");
+    expect(&mut h, "1 results");
+    expect(&mut h, &format!("{prefix}2"));
+    expect_gone(&mut h, &format!("{prefix}1"));
+    expect(&mut h, "saigon");
+    type_into(&mut h, "Search query", "@city:{hanoi}");
+    expect(&mut h, "2 results");
+    expect(&mut h, &format!("{prefix}3"));
+    shot(&mut h, "search-tab");
+    // A broken query shows the server's error instead of results.
+    type_into(&mut h, "Search query", "@city:{");
+    assert!(
+        wait_for(&mut h, "query error", |h| !has(h, "2 results")),
+        "a malformed query still showed the old results"
+    );
+
+    let _ = try_cmd(&mut conn, &["FT.DROPINDEX", &index]);
+    for n in ["1", "2", "3"] {
+        side(&mut conn, &["DEL", &format!("{prefix}{n}")]);
+    }
+}
+
+#[test]
+fn zb_search_tab_without_the_module() {
+    let Some(mut conn) = side_client() else { return };
+    if try_cmd(&mut conn, &["FT._LIST"]).is_ok() {
+        return;
+    }
+    let Some(mut h) = connected() else { return };
+    open_tab(&mut h, "Search");
+    assert!(
+        wait_for(&mut h, "no-search message", |h| h.query_by_label_contains("This server has no search commands").is_some()),
+        "the tab did not explain that search is unavailable"
+    );
+}
+
+#[test]
+fn zc_time_series_view() {
+    let Some(mut conn) = side_client() else { return };
+    let key = format!("smoke:ts:{}", uuid::Uuid::new_v4().simple());
+    let valkey = is_valkey(&mut conn);
+    if !available(try_cmd(&mut conn, &["TS.CREATE", &key, "LABELS", "sensor", "a"]), "time series", !valkey) {
+        return;
+    }
+    for (t, v) in [("1000", "1.5"), ("2000", "2.5"), ("3000", "2")] {
+        side(&mut conn, &["TS.ADD", &key, t, v]);
+    }
+    let Some(mut h) = connected_sized(egui::Vec2::new(1100.0, 700.0), rendering()) else { return };
+    select_key(&mut h, &key);
+    expect(&mut h, "3 samples");
+    expect(&mut h, "sensor=a");
+    expect(&mut h, "kept forever");
+    // Add one through the dialog ("*" = now).
+    h.get_by_label("Add Sample...").click();
+    expect(&mut h, "Use * as the timestamp for \"now\".");
+    h.get_by_label("Add Sample").click();
+    expect(&mut h, "4 samples");
+
+    // A long series is charted as averages instead of being fetched whole.
+    let big = format!("{key}:big");
+    side(&mut conn, &["TS.CREATE", &big]);
+    let mut pipe = medis_core::redis::pipe();
+    for i in 0..5000 {
+        pipe.cmd("TS.ADD").arg(&big).arg(1_000_000 + i * 1000).arg(i % 50);
+    }
+    let _: medis_core::redis::Value = pipe.query(&mut conn).unwrap();
+    filter_to(&mut h, &format!("{key}*"), &big);
+    click_with(&mut h, &big, egui::Modifiers::NONE);
+    expect(&mut h, "5000 samples");
+    assert!(
+        wait_for(&mut h, "downsampling note", |h| h.query_by_label_contains("Showing the average of every").is_some()),
+        "5000 samples were not downsampled"
+    );
+    shot(&mut h, "time-series");
+    side(&mut conn, &["DEL", &key, &big]);
+}
+
+#[test]
+fn zd_bloom_filter_view() {
+    let Some(mut conn) = side_client() else { return };
+    let key = format!("smoke:bloom:{}", uuid::Uuid::new_v4().simple());
+    if !available(try_cmd(&mut conn, &["BF.ADD", &key, "apple"]), "Bloom filters", true) {
+        return;
+    }
+    let Some(mut h) = connected_sized(egui::Vec2::new(1100.0, 700.0), rendering()) else { return };
+    select_key(&mut h, &key);
+    expect(&mut h, "Bloom filter");
+    type_into(&mut h, "Item to check", "apple");
+    expect(&mut h, "Probably in the filter.");
+    type_into(&mut h, "Item to check", "never-added-item");
+    expect(&mut h, "Definitely not in the filter.");
+    shot(&mut h, "bloom-filter");
+    side(&mut conn, &["DEL", &key]);
+}
+
+#[test]
+fn ze_other_probabilistic_views() {
+    let Some(mut conn) = side_client() else { return };
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let valkey = is_valkey(&mut conn);
+    let (topk, cms, td, cf) = (format!("smoke:topk:{id}"), format!("smoke:cms:{id}"), format!("smoke:td:{id}"), format!("smoke:cf:{id}"));
+    if !available(try_cmd(&mut conn, &["TOPK.RESERVE", &topk, "3"]), "top-k, count-min sketch and t-digest", !valkey) {
+        return;
+    }
+    side(&mut conn, &["TOPK.ADD", &topk, "a", "a", "a", "b"]);
+    side(&mut conn, &["CMS.INITBYDIM", &cms, "2000", "5"]);
+    side(&mut conn, &["CMS.INCRBY", &cms, "apple", "12"]);
+    side(&mut conn, &["TDIGEST.CREATE", &td]);
+    side(&mut conn, &["TDIGEST.ADD", &td, "1", "2", "3", "4", "5"]);
+    side(&mut conn, &["CF.ADD", &cf, "apple"]);
+
+    let Some(mut h) = connected() else { return };
+    select_key(&mut h, &topk);
+    expect(&mut h, "Top-K");
+    expect(&mut h, "TOP ITEMS");
+    type_into(&mut h, "Item to check", "a");
+    expect(&mut h, "In the top-k list.");
+
+    select_key(&mut h, &cms);
+    expect(&mut h, "Count-min sketch");
+    type_into(&mut h, "Item to check", "apple");
+    expect(&mut h, "Estimated count: 12");
+
+    select_key(&mut h, &td);
+    expect(&mut h, "t-digest");
+    type_into(&mut h, "Item to check", "0.5");
+    expect(&mut h, "Value at that quantile: 3");
+
+    select_key(&mut h, &cf);
+    expect(&mut h, "Cuckoo filter");
+    type_into(&mut h, "Item to check", "apple");
+    expect(&mut h, "Probably in the filter.");
+    side(&mut conn, &["DEL", &topk, &cms, &td, &cf]);
+}

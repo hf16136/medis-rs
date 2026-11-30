@@ -20,7 +20,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::ui::favorites::Favorites;
 use crate::ui::modal::{Callback, ModalSpec, Modals, Outcome};
 use crate::ui::theme::Palette;
-use crate::ui::{analysis, config, connect, content, editor, footer, keys, pubsub, terminal};
+use crate::ui::{analysis, config, connect, content, editor, footer, keys, pubsub, search, terminal};
 
 /// The UI modules that can send requests and receive their answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,10 +33,11 @@ pub enum Module {
     Footer,
     Analysis,
     PubSub,
+    Search,
 }
 
 impl Module {
-    pub const ALL: [Module; 8] = [
+    pub const ALL: [Module; 9] = [
         Module::Keys,
         Module::Content,
         Module::Editor,
@@ -45,6 +46,7 @@ impl Module {
         Module::Footer,
         Module::Analysis,
         Module::PubSub,
+        Module::Search,
     ];
 }
 
@@ -55,6 +57,7 @@ pub enum MainTab {
     Content,
     Terminal,
     PubSub,
+    Search,
     Analysis,
     Config,
 }
@@ -113,6 +116,7 @@ pub struct Instance {
     pub footer: footer::FooterState,
     pub analysis: analysis::AnalysisState,
     pub pubsub: pubsub::PubSubState,
+    pub search: search::SearchState,
 
     // ---- connection screen ----
     pub connect: connect::ConnectState,
@@ -142,6 +146,7 @@ impl Instance {
             footer: Default::default(),
             analysis: Default::default(),
             pubsub: Default::default(),
+            search: Default::default(),
             connect: Default::default(),
             tx: None,
             rx: None,
@@ -226,6 +231,7 @@ impl Instance {
         self.footer = Default::default();
         self.analysis = Default::default();
         self.pubsub = Default::default();
+        self.search = Default::default();
     }
 
     /// The text for the native window title.
@@ -307,6 +313,7 @@ impl Instance {
             Module::Footer => footer::handle_evt(self, cx, evt),
             Module::Analysis => analysis::handle_evt(self, cx, evt),
             Module::PubSub => pubsub::handle_evt(self, cx, evt),
+            Module::Search => search::handle_evt(self, cx, evt),
         }
     }
 }

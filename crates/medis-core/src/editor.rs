@@ -36,16 +36,20 @@ pub const INFLATE_LIMIT: u64 = 8 * 1024 * 1024;
 /// Alert text for a bad hex text on save.
 pub const INVALID_HEX: &str = "The hex text is invalid: use pairs of 0-9 and a-f.";
 
-/// `de ad be ef`, 16 bytes per line.
+/// `de ad be ef`, 16 bytes per line. Table-driven and allocation-free per byte: it runs on
+/// every value the editor loads.
 pub fn to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 3);
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 3);
     for (i, b) in bytes.iter().enumerate() {
         if i > 0 {
-            out.push(if i % 16 == 0 { '\n' } else { ' ' });
+            out.push(if i % 16 == 0 { b'\n' } else { b' ' });
         }
-        out.push_str(&format!("{b:02x}"));
+        out.push(DIGITS[(b >> 4) as usize]);
+        out.push(DIGITS[(b & 15) as usize]);
     }
-    out
+    // Only ASCII was pushed.
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Parses hex pairs, ignoring whitespace.

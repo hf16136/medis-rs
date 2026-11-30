@@ -103,6 +103,8 @@ pub fn badge_color(ktype: &str) -> Color32 {
         "set" => rgb(0x23, 0x9f, 0xf2),
         "stream" => rgb(0x2e, 0xa8, 0x8a),
         "ReJSON-RL" => rgb(0x6b, 0x7c, 0xe8),
+        "TSDB-TYPE" => rgb(0xd9, 0x7a, 0x2b),
+        "MBbloom--" | "bloomfltr" | "MBbloomCF" | "TopK-TYPE" | "CMSk-TYPE" | "TDIS-TYPE" => rgb(0x8a, 0x8f, 0x98),
         _ => rgb(0x60, 0xd4, 0xca),
     }
 }
@@ -113,6 +115,12 @@ pub fn badge_label(ktype: &str) -> &str {
         "string" => "str",
         "stream" => "strm",
         "ReJSON-RL" => "json",
+        "TSDB-TYPE" => "ts",
+        "MBbloom--" | "bloomfltr" => "bloom",
+        "MBbloomCF" => "cuckoo",
+        "TopK-TYPE" => "topk",
+        "CMSk-TYPE" => "cms",
+        "TDIS-TYPE" => "tdig",
         other => other,
     }
 }

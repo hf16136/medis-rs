@@ -102,6 +102,7 @@ pub enum TabIcon {
     Cog,
     Signal,
     Chart,
+    Magnifier,
 }
 
 pub fn paint_tab_icon(p: &egui::Painter, rect: Rect, icon: TabIcon, col: Color32) {
@@ -137,6 +138,10 @@ pub fn paint_tab_icon(p: &egui::Painter, rect: Rect, icon: TabIcon, col: Color32
             for (dx, h) in [(-4.5, 5.0), (0.0, 10.0), (4.5, 7.0)] {
                 p.line_segment([Pos2::new(c.x + dx, base), Pos2::new(c.x + dx, base - h)], Stroke::new(2.4, col));
             }
+        }
+        TabIcon::Magnifier => {
+            p.circle_stroke(Pos2::new(c.x - 1.5, c.y - 1.5), 4.0, s);
+            p.line_segment([Pos2::new(c.x + 1.6, c.y + 1.6), Pos2::new(c.x + 5.5, c.y + 5.5)], Stroke::new(1.8, col));
         }
         TabIcon::Cog => {
             p.circle_stroke(c, 3.0, s);

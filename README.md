@@ -40,6 +40,11 @@ Works with **Redis** and **Valkey**.
 - **Multi-select** (Ctrl/Cmd-click, Shift-click, Ctrl/Cmd+A) to delete or export many keys at
   once, or a whole tree folder.
 - **Editors** for strings, hashes, lists, sets, sorted sets, **streams** and RedisJSON documents.
+- **Time series** shown as a chart (long series are averaged on the server, never fetched whole),
+  and info pages for **Bloom filters, cuckoo filters, top-k, count-min sketches and t-digests**
+  with a box to check an item.
+- **Search** tab: browse search indexes (Redis Query Engine, valkey-search), see their fields, and
+  run queries.
 - **Value formats**: raw text, JSON, MessagePack, hex, Base64, and gzip / zlib-compressed values
   shown decompressed.
 - **Key operations**: add, rename, duplicate, delete, set expiration, and expiration of single
@@ -48,6 +53,8 @@ Works with **Redis** and **Valkey**.
 - **Terminal** tab for running commands, a **Pub/Sub** tab to watch and publish messages, an
   **Analysis** tab with the slow log and memory use by key prefix, and a **Config** tab for
   server settings.
+- Built for large databases: the key list only draws what is visible and handles hundreds of
+  thousands of keys, and bulk delete, export and memory analysis send commands in batches.
 - Several connections at once, in tabs or windows.
 - Light and dark themes: use the sun/moon button, or **View → Appearance** to follow the system.
 

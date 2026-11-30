@@ -302,15 +302,21 @@ pub async fn delete(conn: &mut RedisConn, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Deletes many keys, one command per key (so it also works across cluster slots). Uses
-/// `UNLINK` (non-blocking) and falls back to `DEL` on servers older than 4.0. Returns how many
-/// existed.
+/// Commands sent per round trip by the bulk operations on a standalone server.
+const BATCH: usize = 500;
+
+/// Deletes many keys and returns how many existed. Uses `UNLINK` (non-blocking), falling back to
+/// `DEL` on servers older than 4.0.
+///
+/// Standalone: [`BATCH`] keys per command, so 10,000 keys take 20 round trips instead of
+/// 10,000. Cluster: one command per key, because keys of different slots cannot share one.
 pub async fn delete_many(conn: &mut RedisConn, keys: &[String]) -> Result<u64> {
+    let per_cmd = if conn.is_cluster() { 1 } else { BATCH };
     let mut n = 0u64;
     let mut unlink = true;
-    for k in keys {
+    for chunk in keys.chunks(per_cmd) {
         if unlink {
-            match redis::cmd("UNLINK").arg(k).query_async::<u64>(conn).await {
+            match redis::cmd("UNLINK").arg(chunk).query_async::<u64>(conn).await {
                 Ok(d) => {
                     n += d;
                     continue;
@@ -319,16 +325,28 @@ pub async fn delete_many(conn: &mut RedisConn, keys: &[String]) -> Result<u64> {
                 Err(e) => return Err(e.into()),
             }
         }
-        n += redis::cmd("DEL").arg(k).query_async::<u64>(conn).await?;
+        n += redis::cmd("DEL").arg(chunk).query_async::<u64>(conn).await?;
     }
     Ok(n)
 }
 
-/// `MEMORY USAGE key` for each key (`None` when the key is gone).
+/// `MEMORY USAGE key` for each key (`None` when the key is gone). Pipelined in batches of
+/// [`BATCH`] on a standalone server; one by one on a cluster.
 pub async fn memory_usage(conn: &mut RedisConn, keys: &[String]) -> Result<Vec<Option<u64>>> {
     let mut out = Vec::with_capacity(keys.len());
-    for k in keys {
-        out.push(redis::cmd("MEMORY").arg("USAGE").arg(k).query_async(conn).await?);
+    if conn.is_cluster() {
+        for k in keys {
+            out.push(redis::cmd("MEMORY").arg("USAGE").arg(k).query_async(conn).await?);
+        }
+        return Ok(out);
+    }
+    for chunk in keys.chunks(BATCH) {
+        let mut pipe = redis::pipe();
+        for k in chunk {
+            pipe.cmd("MEMORY").arg("USAGE").arg(k);
+        }
+        let sizes: Vec<Option<u64>> = pipe.query_async(conn).await?;
+        out.extend(sizes);
     }
     Ok(out)
 }
@@ -344,14 +362,30 @@ pub struct DumpedKey {
     pub data: Vec<u8>,
 }
 
-/// `DUMP` + `PTTL` for each key; keys that no longer exist are skipped.
+/// `DUMP` + `PTTL` for each key; keys that no longer exist are skipped. Pipelined in batches on
+/// a standalone server (smaller batches than the other bulk operations: dumps can be large).
 pub async fn dump_keys(conn: &mut RedisConn, keys: &[String]) -> Result<Vec<DumpedKey>> {
     let mut out = Vec::new();
-    for k in keys {
-        let data: Option<Vec<u8>> = redis::cmd("DUMP").arg(k).query_async(conn).await?;
-        let Some(data) = data else { continue };
-        let pttl: i64 = redis::cmd("PTTL").arg(k).query_async(conn).await?;
-        out.push(DumpedKey { key: k.clone(), pttl: pttl.max(0) as u64, data });
+    if conn.is_cluster() {
+        for k in keys {
+            let data: Option<Vec<u8>> = redis::cmd("DUMP").arg(k).query_async(conn).await?;
+            let Some(data) = data else { continue };
+            let pttl: i64 = redis::cmd("PTTL").arg(k).query_async(conn).await?;
+            out.push(DumpedKey { key: k.clone(), pttl: pttl.max(0) as u64, data });
+        }
+        return Ok(out);
+    }
+    for chunk in keys.chunks(100) {
+        let mut pipe = redis::pipe();
+        for k in chunk {
+            pipe.cmd("DUMP").arg(k).cmd("PTTL").arg(k);
+        }
+        let rows: Vec<(Option<Vec<u8>>, i64)> = pipe.query_async(conn).await?;
+        for (k, (data, pttl)) in chunk.iter().zip(rows) {
+            if let Some(data) = data {
+                out.push(DumpedKey { key: k.clone(), pttl: pttl.max(0) as u64, data });
+            }
+        }
     }
     Ok(out)
 }
@@ -395,6 +429,11 @@ const READ_COMMANDS: &[&str] = &[
     "XREVRANGE", "ZCARD", "ZCOUNT", "ZDIFF", "ZINTER", "ZINTERCARD", "ZLEXCOUNT", "ZMSCORE", "ZRANDMEMBER",
     "ZRANGE", "ZRANGEBYLEX", "ZRANGEBYSCORE", "ZRANK", "ZREVRANGE", "ZREVRANGEBYLEX", "ZREVRANGEBYSCORE",
     "ZREVRANK", "ZSCAN", "ZSCORE", "ZUNION",
+    // Search, time series and probabilistic types (read side only).
+    "FT._LIST", "FT.INFO", "FT.SEARCH", "FT.EXPLAIN", "TS.INFO", "TS.GET", "TS.RANGE", "TS.REVRANGE", "TS.MGET",
+    "TS.MRANGE", "TS.QUERYINDEX", "BF.INFO", "BF.EXISTS", "BF.MEXISTS", "BF.CARD", "CF.INFO", "CF.EXISTS",
+    "CF.MEXISTS", "CF.COUNT", "TOPK.INFO", "TOPK.LIST", "TOPK.QUERY", "CMS.INFO", "CMS.QUERY", "TDIGEST.INFO",
+    "TDIGEST.QUANTILE", "TDIGEST.CDF", "TDIGEST.MIN", "TDIGEST.MAX",
 ];
 
 /// Sub-commands of otherwise read-only commands that do change something.

@@ -50,10 +50,20 @@ const SEP: char = ':';
 /// One visible row of the list.
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
-    /// A group of keys sharing `path` (which ends with the separator).
-    Folder { path: String, name: String, depth: u16, count: usize, open: bool },
+    /// A group of keys. Boxed so a row stays small: a list of a million keys is a million rows.
+    Folder(Box<FolderRow>),
     /// `items[idx]`; the label starts at byte `label` of the key.
     Key { idx: usize, depth: u16, label: usize },
+}
+
+/// A folder of the tree: the keys sharing `path` (which ends with the separator).
+#[derive(Clone, Debug, PartialEq)]
+struct FolderRow {
+    path: String,
+    name: String,
+    depth: u16,
+    count: usize,
+    open: bool,
 }
 
 /// Builds the visible rows. Flat: one row per key, in scan order. Tree: keys sorted by name and
@@ -71,7 +81,7 @@ fn build_rows(items: &[KeyItem], tree: bool, open: &HashSet<String>) -> Vec<Row>
 }
 
 /// Orders text the way people read it: digit runs compare as numbers, so `key:2` sorts before
-/// `key:10`.
+/// `key:10`. Allocation-free: sorting a large tree calls this millions of times.
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -80,9 +90,11 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
             let run = |s: &[u8], from: usize| (from..s.len()).find(|k| !s[*k].is_ascii_digit()).unwrap_or(s.len());
             let (ie, je) = (run(a, i), run(b, j));
-            let strip = |s: &[u8]| s.iter().position(|c| *c != b'0').map(|z| s[z..].to_vec()).unwrap_or_default();
-            let (x, y) = (strip(&a[i..ie]), strip(&b[j..je]));
-            let ord = x.len().cmp(&y.len()).then_with(|| x.cmp(&y));
+            // Compare without leading zeros: the longer number is bigger, equal lengths compare
+            // digit by digit.
+            let strip = |s: &[u8], from: usize, to: usize| (from..to).find(|k| s[*k] != b'0').unwrap_or(to);
+            let (x, y) = (&a[strip(a, i, ie)..ie], &b[strip(b, j, je)..je]);
+            let ord = x.len().cmp(&y.len()).then_with(|| x.cmp(y));
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -130,7 +142,13 @@ fn group(items: &[KeyItem], order: &[usize], prefix: usize, depth: u16, open: &H
     for f in &folders {
         let path = &items[order[f.0]].key[..f.2];
         let is_open = open.contains(path);
-        out.push(Row::Folder { path: path.to_string(), name: name_of(f).to_string(), depth, count: f.1 - f.0, open: is_open });
+        out.push(Row::Folder(Box::new(FolderRow {
+            path: path.to_string(),
+            name: name_of(f).to_string(),
+            depth,
+            count: f.1 - f.0,
+            open: is_open,
+        })));
         if is_open {
             group(items, &order[f.0..f.1], f.2, depth + 1, open, out);
         }
@@ -177,6 +195,8 @@ pub struct KeysState {
     /// The visible rows, rebuilt when `rows_sig` no longer matches.
     rows: Vec<Row>,
     rows_sig: Option<(u64, usize, bool)>,
+    /// When `rows` was last rebuilt in full.
+    rows_built: Option<std::time::Instant>,
     /// Bumped whenever `items` or `open` change.
     rev: u64,
     /// Every selected key (the primary one, `selected`, included).
@@ -185,18 +205,43 @@ pub struct KeysState {
     anchor: Option<usize>,
 }
 
+/// How many keys the list holds.
+pub fn loaded_count(inst: &Instance) -> usize {
+    inst.keys.items.len()
+}
+
 /// Names of the keys loaded in the list (for the memory analysis).
 pub fn loaded_keys(inst: &Instance) -> Vec<String> {
     inst.keys.items.iter().map(|i| i.key.clone()).collect()
 }
 
+/// While a scan streams keys in, the tree is re-sorted at most this often.
+const TREE_REBUILD_EVERY: f64 = 0.25;
+
 /// Makes `st.rows` match the items / tree mode / open folders.
+///
+/// Cost matters here: a scan appends thousands of keys per batch, many times a second.
+/// * Flat list: appended keys only extend `rows` (no rebuild).
+/// * Tree: a rebuild sorts every key, so while keys are still arriving it runs at most every
+///   [`TREE_REBUILD_EVERY`] seconds; anything else (opening a folder, deleting) rebuilds at once.
 fn ensure_rows(st: &mut KeysState) {
     let sig = (st.rev, st.items.len(), st.tree);
-    if st.rows_sig != Some(sig) {
-        st.rows = build_rows(&st.items, st.tree, &st.open);
-        st.rows_sig = Some(sig);
+    if st.rows_sig == Some(sig) {
+        return;
     }
+    let appended_only = st.rows_sig.is_some_and(|(rev, len, tree)| rev == st.rev && tree == st.tree && len <= st.items.len());
+    if appended_only && !st.tree {
+        let from = st.rows.len();
+        st.rows.extend((from..st.items.len()).map(|idx| Row::Key { idx, depth: 0, label: 0 }));
+        st.rows_sig = Some(sig);
+        return;
+    }
+    if appended_only && st.tree && st.scanning && st.rows_built.is_some_and(|t| t.elapsed().as_secs_f64() < TREE_REBUILD_EVERY) {
+        return;
+    }
+    st.rows = build_rows(&st.items, st.tree, &st.open);
+    st.rows_sig = Some(sig);
+    st.rows_built = Some(std::time::Instant::now());
 }
 
 fn row_of(st: &KeysState, idx: usize) -> Option<usize> {
@@ -347,7 +392,7 @@ fn range_select(inst: &mut Instance, row: usize, idx: usize) {
         .iter()
         .filter_map(|r| match r {
             Row::Key { idx, .. } => inst.keys.items.get(*idx).map(|i| i.key.clone()),
-            Row::Folder { .. } => None,
+            Row::Folder(_) => None,
         })
         .collect();
     inst.keys.multi = keys.into_iter().collect();
@@ -627,8 +672,8 @@ pub fn handle_evt(inst: &mut Instance, cx: &mut Cx, evt: &Evt) {
     match evt {
         Evt::ScanBatch { id, keys, cursor } if inst.keys.scan_id == Some(*id) => {
             let st = &mut inst.keys;
+            // Appending does not bump `rev`: `ensure_rows` sees a longer list and extends.
             st.items.extend(keys.iter().cloned());
-            st.rev += 1;
             st.cursor = cursor.clone();
             if !st.auto_selected && inst.selected_key.is_none() && !inst.keys.items.is_empty() {
                 inst.keys.auto_selected = true;
@@ -983,8 +1028,8 @@ fn list(ui: &mut egui::Ui, inst: &mut Instance, cx: &mut Cx) {
             }
             let (i, depth, label_from) = match &rows[row] {
                 Row::Key { idx, depth, label } => (*idx, *depth, *label),
-                Row::Folder { path, name, depth, count, open } => {
-                    folder_row(ui, rect, &resp, &pal, path, name, *depth, *count, *open, &mut ev);
+                Row::Folder(f) => {
+                    folder_row(ui, rect, &resp, &pal, &f.path, &f.name, f.depth, f.count, f.open, &mut ev);
                     continue;
                 }
             };
@@ -1302,7 +1347,7 @@ mod tests {
     fn describe(rows: &[Row], items: &[KeyItem]) -> Vec<String> {
         rows.iter()
             .map(|r| match r {
-                Row::Folder { name, depth, count, open, .. } => format!("{}[{name}] {count}{}", "  ".repeat(*depth as usize), if *open { " open" } else { "" }),
+                Row::Folder(f) => format!("{}[{}] {}{}", "  ".repeat(f.depth as usize), f.name, f.count, if f.open { " open" } else { "" }),
                 Row::Key { idx, depth, label } => format!("{}{}", "  ".repeat(*depth as usize), &items[*idx].key[*label..]),
             })
             .collect()
@@ -1339,5 +1384,44 @@ mod tests {
         // Every key is reachable exactly once when everything is open.
         let keys = rows.iter().filter(|r| matches!(r, Row::Key { .. })).count();
         assert_eq!(keys, it.len());
+    }
+
+    /// Prints how long the row building takes on a big key list. Not a pass/fail test:
+    /// `cargo test --release -p medis-app perf_ -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn perf_rows_on_a_large_key_list() {
+        let n = 300_000;
+        let it: Vec<KeyItem> = (0..n)
+            .map(|i| KeyItem { key: format!("app{}:user:{}:field{}", i % 7, i / 30, i % 30), ktype: "string".into() })
+            .collect();
+        let time = |what: &str, f: &mut dyn FnMut() -> usize| {
+            let t = std::time::Instant::now();
+            let rows = f();
+            eprintln!("{what:<44} {:>8.1} ms  ({rows} rows)", t.elapsed().as_secs_f64() * 1e3);
+        };
+        let none = HashSet::new();
+        time("flat, full build", &mut || build_rows(&it, false, &none).len());
+        time("tree, all folders closed", &mut || build_rows(&it, true, &none).len());
+        let mut open = HashSet::new();
+        for item in &it {
+            for (i, _) in item.key.match_indices(SEP) {
+                open.insert(item.key[..i + 1].to_string());
+            }
+        }
+        time("tree, every folder open", &mut || build_rows(&it, true, &open).len());
+
+        // What a scan batch costs: the flat list only extends.
+        let mut st = KeysState { items: it[..n - 2000].to_vec(), ..Default::default() };
+        ensure_rows(&mut st);
+        eprintln!("size of one row: {} bytes", std::mem::size_of::<Row>());
+        // The first append may grow the buffer once; later ones are the steady state.
+        for part in it[n - 2000..].chunks(1000) {
+            st.items.extend_from_slice(part);
+            time("flat, scan batch of 1000 more keys", &mut || {
+                ensure_rows(&mut st);
+                st.rows.len()
+            });
+        }
     }
 }
