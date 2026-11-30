@@ -116,11 +116,11 @@ pub fn badge_label(ktype: &str) -> &str {
         "stream" => "strm",
         "ReJSON-RL" => "json",
         "TSDB-TYPE" => "ts",
-        "MBbloom--" | "bloomfltr" => "bloom",
-        "MBbloomCF" => "cuckoo",
+        "MBbloom--" | "bloomfltr" => "bf",
+        "MBbloomCF" => "cf",
         "TopK-TYPE" => "topk",
         "CMSk-TYPE" => "cms",
-        "TDIS-TYPE" => "tdig",
+        "TDIS-TYPE" => "td",
         other => other,
     }
 }
