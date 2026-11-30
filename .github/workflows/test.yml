@@ -58,7 +58,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
-            libx11-dev libxcursor-dev libxrandr-dev libxi-dev redis-tools
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev redis-tools mesa-vulkan-drivers
 
       - name: Server version
         run: redis-cli INFO server | grep -i -E "redis_version|valkey_version|server_name" || true
@@ -77,3 +77,19 @@ jobs:
       - name: Tests skipped because this server lacks the feature
         if: always()
         run: cat "${{ runner.temp }}/skipped.txt" 2>/dev/null || echo "none"
+
+      # Pictures of the screens that need a new server, to look at after the run.
+      - name: Render screenshots
+        if: matrix.name == 'redis-8'
+        env:
+          MEDIS_TEST_REDIS: redis://127.0.0.1:6379
+          MEDIS_SHOTS_DIR: ${{ runner.temp }}/shots
+        run: cargo test -p medis-app --locked smoke_tests::z
+
+      - name: Upload screenshots
+        if: matrix.name == 'redis-8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: warn
